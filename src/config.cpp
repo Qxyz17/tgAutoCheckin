@@ -23,7 +23,7 @@ std::wstring data_dir() {
     } else {
         dir = L".";
     }
-    dir += L"\\TGCheckinCpp";
+    dir += L"\\tgAutoCheckin";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }

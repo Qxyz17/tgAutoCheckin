@@ -71,7 +71,7 @@ void App::createWindow() {
     wc.hInstance = inst_;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = L"TGCheckinMainWnd";
+    wc.lpszClassName = L"tgAutoCheckinMainWnd";
     wc.hIcon = LoadIconW(inst_, MAKEINTRESOURCEW(IDI_APP));
     wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
@@ -80,7 +80,7 @@ void App::createWindow() {
     fontBold_ = make_font(17, FW_SEMIBOLD, L"Microsoft YaHei UI");
     fontMono_ = make_font(13, FW_NORMAL, L"Consolas");
 
-    hwnd_ = CreateWindowExW(0, L"TGCheckinMainWnd", L"TGCheckin", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    hwnd_ = CreateWindowExW(0, L"tgAutoCheckinMainWnd", L"tgAutoCheckin", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 760, 560, nullptr, nullptr, inst_, this);
     if (!hwnd_) return;
 
@@ -151,7 +151,7 @@ void App::createTray() {
     nid_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid_.uCallbackMessage = WM_TRAY;
     nid_.hIcon = icon_;
-    wcscpy_s(nid_.szTip, L"TGCheckin");
+    wcscpy_s(nid_.szTip, L"tgAutoCheckin");
     Shell_NotifyIconW(NIM_ADD, &nid_);
     nid_.uVersion = NOTIFYICON_VERSION_4;
     Shell_NotifyIconW(NIM_SETVERSION, &nid_);
@@ -189,15 +189,15 @@ void App::saveFromUi() {
     while (!cfg.message.empty() && cfg.message.back() == L'\r') cfg.message.pop_back();
     int hh = 0, mm = 0;
     if (!parse_time_hhmm(cfg.send_time, hh, mm)) {
-        MessageBoxW(hwnd_, L"发送时间格式应为 HH:MM，例如 09:00", L"TGCheckin", MB_ICONWARNING);
+        MessageBoxW(hwnd_, L"发送时间格式应为 HH:MM，例如 09:00", L"tgAutoCheckin", MB_ICONWARNING);
         return;
     }
     if (cfg.target.empty()) {
-        MessageBoxW(hwnd_, L"目标用户名不能为空", L"TGCheckin", MB_ICONWARNING);
+        MessageBoxW(hwnd_, L"目标用户名不能为空", L"tgAutoCheckin", MB_ICONWARNING);
         return;
     }
     if (cfg.message.empty()) {
-        MessageBoxW(hwnd_, L"消息内容不能为空", L"TGCheckin", MB_ICONWARNING);
+        MessageBoxW(hwnd_, L"消息内容不能为空", L"tgAutoCheckin", MB_ICONWARNING);
         return;
     }
     worker_->cmdSave(cfg);
@@ -255,7 +255,7 @@ void App::refreshUi() {
     }
 
     // 托盘提示
-    swprintf_s(buf, L"TGCheckin - %s", s.status.c_str());
+    swprintf_s(buf, L"tgAutoCheckin - %s", s.status.c_str());
     if (wcscmp(buf, nid_.szTip) != 0) {
         wcscpy_s(nid_.szTip, buf);
         Shell_NotifyIconW(NIM_MODIFY, &nid_);

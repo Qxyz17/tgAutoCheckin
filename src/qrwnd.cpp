@@ -18,7 +18,7 @@ struct QrState {
     bool expired = false;
 };
 
-static const wchar_t* kQrClass = L"TGCheckinQrWnd";
+static const wchar_t* kQrClass = L"tgAutoCheckinQrWnd";
 static const UINT_PTR kTickId = 77;
 
 static HFONT makeQrFont(int px, int weight, const wchar_t* face) {

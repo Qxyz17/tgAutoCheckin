@@ -1,4 +1,4 @@
-# TGCheckin
+# tgAutoCheckin
 
 Windows 托盘版 Telegram 定时签到工具，使用 C++17 与 Win32 API，本地直接连接 Telegram DC，不依赖 BotFather 或 Telegram API 申请。
 
@@ -10,7 +10,7 @@ Windows 托盘版 Telegram 定时签到工具，使用 C++17 与 Win32 API，本
 - 二维码过期自动刷新，支持登录令牌跨数据中心迁移
 - 支持两步验证密码（SRP）
 - 每日同一时间只发送一次，当天已发送则跳过
-- 账号密码仅用于本次两步验证，不落盘；会话文件与配置保存在 `%LOCALAPPDATA%\TGCheckinCpp`
+- 账号密码仅用于本次两步验证，不落盘；会话文件与配置保存在 `%LOCALAPPDATA%\tgAutoCheckin`
 - 界面、二维码、日志全部使用 Unicode（Wide API + UTF-8 源码）
 
 ## 目录结构
@@ -42,10 +42,10 @@ third_party/    第三方库（mbedtls、zlib、qrcodegen、nlohmann json）
 ```bat
 call "D:\software\VisualStudio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target tg-checkin
+cmake --build build --target tgAutoCheckin
 ```
 
-生成 `build/tg-checkin.exe`（Windows GUI 子系统）。
+生成 `build/tgAutoCheckin.exe`（Windows GUI 子系统）。
 
 `-DTGC_BUILD_TESTS=ON`（默认）会额外构建 `tg-selftest`：
 
@@ -58,7 +58,7 @@ build\tg-selftest.exe net
 
 ## 使用
 
-1. 运行 `tg-checkin.exe`，主窗口列出目标用户名、消息内容、发送时间，默认 `@zakadeep_bot`、`/checkin`、`09:00`。
+1. 运行 `tgAutoCheckin.exe`，主窗口列出目标用户名、消息内容、发送时间，默认 `@zakadeep_bot`、`/checkin`、`09:00`。
 2. 点“扫码登录”，弹出二维码窗口。用已登录 Telegram 账号的手机客户端扫码并确认。
 3. 二维码过期会自动刷新；登录成功后状态栏显示账号。
 4. 修改目标用户名、消息、发送时间后点“保存设置”。
@@ -74,7 +74,7 @@ build\tg-selftest.exe net
 
 ## 配置文件
 
-位置：`%LOCALAPPDATA%\TGCheckinCpp\`
+位置：`%LOCALAPPDATA%\tgAutoCheckin\`
 
 - `config.json`：`target`、`message`、`send_time`（`HH:MM`）
 - `state.json`：`last_send_date`、`logged_in`、`self_username`、`self_name`

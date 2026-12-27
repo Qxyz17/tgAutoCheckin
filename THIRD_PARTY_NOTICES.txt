@@ -1,4 +1,4 @@
-TGCheckin 第三方组件
+tgAutoCheckin 第三方组件
 
 - mbedtls 2.28.8：Apache-2.0 OR GPL-2.0-or-later，见 third_party/mbedtls/LICENSE。
   项目只编译 AES、SHA、BIGNUM、MD、PKCS5 子集，配置文件为 third_party/mbedtls_config/tg_config.h。

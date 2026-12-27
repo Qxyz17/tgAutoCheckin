@@ -11,11 +11,11 @@ BEGIN
     BEGIN
         BLOCK "080404b0"
         BEGIN
-            VALUE "FileDescription", "TGCheckin"
+            VALUE "FileDescription", "tgAutoCheckin"
             VALUE "FileVersion", "1.0.0"
-            VALUE "ProductName", "TGCheckin"
+            VALUE "ProductName", "tgAutoCheckin"
             VALUE "ProductVersion", "1.0.0"
-            VALUE "OriginalFilename", "tg-checkin.exe"
+            VALUE "OriginalFilename", "tgAutoCheckin.exe"
         END
     END
     BLOCK "VarFileInfo"
