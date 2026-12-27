@@ -1,0 +1,25 @@
+#include <windows.h>
+#include "resource.h"
+
+IDI_APP ICON "..\\res\\app.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "FileDescription", "TGCheckin"
+            VALUE "FileVersion", "1.0.0"
+            VALUE "ProductName", "TGCheckin"
+            VALUE "ProductVersion", "1.0.0"
+            VALUE "OriginalFilename", "tg-checkin.exe"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

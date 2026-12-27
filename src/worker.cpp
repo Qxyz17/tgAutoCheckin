@@ -1,0 +1,574 @@
+#include "worker.hpp"
+#include "util.hpp"
+#include <cstdio>
+#include <ctime>
+
+namespace tgc {
+
+static const size_t kMaxLogLines = 300;
+
+static std::wstring now_hms_local() {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t buf[16];
+    swprintf_s(buf, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+Worker::Worker(HWND notifyWnd) : hwnd_(notifyWnd) {
+    load_config(cfg_);
+    load_runtime(rt_);
+    if (rt_.logged_in) {
+        snap_.loggedIn = true;
+        snap_.account = rt_.self_username.empty() ? L"已登录" : (L"@" + rt_.self_username);
+    }
+    { std::lock_guard<std::mutex> lk(snapMtx_); updateNextSendLocked(); }
+}
+
+Worker::~Worker() { stop(); }
+
+void Worker::start() {
+    stop_.store(false);
+    thread_ = std::thread([this] { run(); });
+}
+
+void Worker::stop() {
+    if (stop_.exchange(true)) return;
+    cv_.notify_all();
+    if (thread_.joinable()) thread_.join();
+    if (client_) {
+        try { client_->close(); } catch (...) {}
+        client_.reset();
+    }
+    connected_ = false;
+}
+
+void Worker::post(std::function<void()> fn) {
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        queue_.push_back(std::move(fn));
+    }
+    cv_.notify_all();
+}
+
+UiSnapshot Worker::snapshot() {
+    std::lock_guard<std::mutex> lk(snapMtx_);
+    return snap_;
+}
+
+void Worker::notify() {
+    if (hwnd_) PostMessageW(hwnd_, WM_APP + 1, 0, 0);
+}
+
+void Worker::log(const std::wstring& line) {
+    {
+        std::lock_guard<std::mutex> lk(snapMtx_);
+        snap_.log.push_back(now_hms_local() + L"  " + line);
+        if (snap_.log.size() > kMaxLogLines) snap_.log.erase(snap_.log.begin());
+    }
+    notify();
+}
+
+static void clear_qr(UiSnapshot& s) {
+    s.qrVisible = false;
+    s.qrUrl.clear();
+    s.qrExpires = 0;
+}
+
+void Worker::cmdSave(const AppConfig& cfg) {
+    post([this, cfg] {
+        cfg_ = cfg;
+        if (!save_config(cfg_)) log(L"保存配置失败");
+        { std::lock_guard<std::mutex> lk(snapMtx_); updateNextSendLocked(); }
+        notify();
+    });
+}
+
+AppConfig Worker::configSnapshot() {
+    std::lock_guard<std::mutex> lk(snapMtx_);
+    return cfg_;
+}
+
+void Worker::cmdAppendLog(const std::wstring& line) { log(line); }
+
+void Worker::cmdLogin() {
+    post([this] {
+        autoLoginTried_ = true;
+        log(L"开始扫码登录");
+        doConnectLogin();
+    });
+}
+
+void Worker::cmdSendNow() {
+    post([this] {
+        AppConfig cfg = cfg_;
+        log(L"立即发送到 " + cfg.target);
+        std::string err;
+        std::wstring res = sendToTarget(cfg.target, cfg.message, err);
+        if (!err.empty()) log(L"发送失败：" + utf8_to_wide(err));
+        else log(res);
+        notify();
+    });
+}
+
+void Worker::cmdPassword(const std::wstring& pwd) {
+    post([this, pwd] {
+        std::string err;
+        if (finishPassword(pwd, err)) {
+            { std::lock_guard<std::mutex> lk(snapMtx_); snap_.passwordNeeded = false; snap_.passwordHint.clear(); }
+            log(L"两步验证通过");
+        } else {
+            log(L"两步验证失败：" + utf8_to_wide(err));
+        }
+        notify();
+    });
+}
+
+void Worker::updateNextSendLocked() {
+    int hh = 0, mm = 0;
+    if (!parse_time_hhmm(cfg_.send_time, hh, mm)) { snap_.nextSend.clear(); return; }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int now = st.wHour * 60 + st.wMinute;
+    bool sentToday = rt_.last_send_date == today_local_date();
+    bool today = !sentToday && now <= hh * 60 + mm;
+    wchar_t buf[64];
+    swprintf_s(buf, L"%s %02d:%02d", today ? L"今天" : L"明天", hh, mm);
+    snap_.nextSend = buf;
+}
+
+void Worker::run() {
+    log(L"程序已启动");
+    while (!stop_.load()) {
+        std::function<void()> fn;
+        {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return stop_.load() || !queue_.empty(); });
+            if (stop_.load()) break;
+            if (!queue_.empty()) { fn = std::move(queue_.front()); queue_.pop_front(); }
+        }
+        if (fn) {
+            { std::lock_guard<std::mutex> lk(snapMtx_); snap_.busy = true; }
+            try { fn(); }
+            catch (const std::exception& e) { log(L"操作异常：" + utf8_to_wide(e.what())); }
+            { std::lock_guard<std::mutex> lk(snapMtx_); snap_.busy = false; }
+            notify();
+        }
+        try { tick(); }
+        catch (const std::exception& e) { log(L"后台异常：" + utf8_to_wide(e.what())); }
+    }
+    if (client_) { try { client_->close(); } catch (...) {} }
+}
+
+bool Worker::ensureConnected() {
+    if (!client_) client_ = std::make_unique<MtProto>();
+    if (connected_) return true;
+    AuthState st;
+    st.dc_id = 2;
+    st.host = "149.154.167.51";
+    st.port = 443;
+    if (load_session(st) && st.auth_key.size() == 256) {
+        client_->setAuth(st);
+    } else {
+        client_->setAuth(st);
+    }
+    client_->connect();
+    connected_ = true;
+    log(L"连接成功，保存会话");
+    bool saved = save_session(client_->auth());
+    if (!saved) log(L"保存会话失败");
+    return true;
+}
+
+void Worker::fetchSelf() {
+    try {
+        Bytes res = client_->invoke(makeGetSelf());
+        SelfUser me;
+        if (parseUsersFirst(res, me)) {
+            rt_.logged_in = true;
+            rt_.self_username = utf8_to_wide(me.username);
+            rt_.self_name = utf8_to_wide(me.first_name);
+            save_runtime(rt_);
+            std::lock_guard<std::mutex> lk(snapMtx_);
+            snap_.loggedIn = true;
+            snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
+            snap_.status = L"已登录";
+            clear_qr(snap_);
+            snap_.passwordNeeded = false;
+        }
+    } catch (const std::exception& e) {
+        log(L"获取账号信息失败：" + utf8_to_wide(e.what()));
+    }
+}
+
+void Worker::doConnectLogin() {
+    try {
+        autoReconnect_ = true;
+        if (!rt_.logged_in && client_) {
+            client_->invalidateAuth();
+            client_->close();
+            connected_ = false;
+        }
+        if (!ensureConnected()) { log(L"无法连接 Telegram"); return; }
+        { std::lock_guard<std::mutex> lk(snapMtx_); snap_.status = L"已连接"; clear_qr(snap_); snap_.passwordNeeded = false; }
+        notify();
+        Bytes res;
+        try {
+            res = client_->invoke(makeExportLoginToken());
+        } catch (const RpcError& e) {
+            if (e.text == "AUTH_KEY_UNREGISTERED" || e.text == "AUTH_KEY_INVALID") {
+                client_->invalidateAuth();
+                client_->close();
+                connected_ = false;
+                if (!ensureConnected()) { log(L"重新握手失败"); return; }
+                res = client_->invoke(makeExportLoginToken());
+            } else if (e.text == "SESSION_PASSWORD_NEEDED") {
+                // 走到这里通常意味着已扫码，进入两步验证
+                snap_.passwordNeeded = true;
+                snap_.qrVisible = false;
+                try {
+                    Bytes pr = client_->invoke(makeGetPassword());
+                    PasswordInfo info;
+                    if (parseAccountPassword(pr, info)) { std::lock_guard<std::mutex> lk(snapMtx_); snap_.passwordHint = utf8_to_wide(info.hint); }
+                } catch (...) {}
+                log(L"需要两步验证密码");
+                notify();
+                return;
+            } else throw;
+        }
+        for (int tries = 0; tries < 4 && !stop_.load(); tries++) {
+            int64_t exp = 0; Bytes tok;
+            if (parseLoginToken(res, exp, tok)) {
+                std::lock_guard<std::mutex> lk(snapMtx_);
+                snap_.qrVisible = true;
+                snap_.qrUrl = L"tg://login?token=" + utf8_to_wide(base64url_nopad(tok));
+                snap_.qrExpires = exp;
+                snap_.status = L"等待扫码";
+                pendingToken_ = tok;
+                lastQrTick_ = GetTickCount64();
+                log(L"二维码已生成");
+                break;
+            }
+            int dc = 0; Bytes mtok;
+            if (parseLoginTokenMigrate(res, dc, mtok)) {
+                SelfUser me;
+                if (importOnDc(dc, mtok, me)) {
+                    rt_.logged_in = true;
+                    rt_.self_username = utf8_to_wide(me.username);
+                    rt_.self_name = utf8_to_wide(me.first_name);
+                    save_runtime(rt_);
+                    std::lock_guard<std::mutex> lk(snapMtx_);
+                    clear_qr(snap_);
+                    snap_.loggedIn = true;
+                    snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
+                    snap_.status = L"已登录";
+                    log(L"登录成功");
+                    break;
+                }
+                res = client_->invoke(makeExportLoginToken());
+                continue;
+            }
+            throw TransportError("unexpected exportLoginToken response");
+        }
+        notify();
+    } catch (const RpcError& e) {
+        log(L"登录错误：" + utf8_to_wide(e.text));
+    } catch (const std::exception& e) {
+        log(L"登录异常：" + utf8_to_wide(e.what()));
+        connected_ = false;
+    }
+}
+
+bool Worker::importOnDc(int dc, const Bytes& token0, SelfUser& me) {
+    Bytes token = token0;
+    client_->switchDc(dc);
+    connected_ = false;
+    for (int hop = 0; hop < 3; hop++) {
+        if (!ensureConnected()) return false;
+        Bytes res;
+        try {
+            res = client_->invoke(makeImportLoginToken(token));
+        } catch (const RpcError& e) {
+            if (e.text == "AUTH_KEY_UNREGISTERED" || e.text == "AUTH_KEY_INVALID") {
+                client_->invalidateAuth();
+                client_->close();
+                connected_ = false;
+                continue;
+            }
+            if (e.text == "SESSION_PASSWORD_NEEDED") throw;
+            log(L"导入令牌错误：" + utf8_to_wide(e.text));
+            return false;
+        }
+        if (parseLoginTokenSuccessAny(res, me)) return true;
+        int nextDc = 0; Bytes nextTok;
+        if (parseLoginTokenMigrate(res, nextDc, nextTok)) {
+            client_->switchDc(nextDc);
+            connected_ = false;
+            token = nextTok;
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+std::wstring Worker::sendToTarget(const std::wstring& target, const std::wstring& message, std::string& err) {
+    try {
+        if (!ensureConnected()) { err = "not connected"; return L""; }
+        std::string user = make_username_from(wide_to_utf8(target));
+        if (user.empty()) { err = "目标用户名为空"; return L""; }
+        int64_t randomId = 0;
+        random_bytes((uint8_t*)&randomId, 8);
+        Bytes rr = client_->invoke(makeResolveUsername(user));
+        Peer peer;
+        if (!parseResolvedPeer(rr, peer)) { err = "未找到目标用户"; return L""; }
+        Bytes req = makeSendMessage(peer.id, peer.access_hash, peer.kind, wide_to_utf8(message), randomId);
+        Bytes res = client_->invoke(req);
+        int32_t pts = 0;
+        if (!parseRpcUpdates(res, pts)) {
+            if (res.size() < 4) { err = "响应异常"; return L""; }
+            uint32_t c = rd32(res.data());
+            if (c != 0x9015e101u && c != 0x74ae4240u && c != 0x15051f54u && c != 0x78d4dec1u) {
+                err = "发送响应异常";
+                return L"";
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(snapMtx_);
+            rt_.last_send_date = today_local_date();
+            updateNextSendLocked();
+        }
+        save_runtime(rt_);
+        return L"已发送到 " + (peer.username.empty() ? utf8_to_wide(peer.title) : (L"@" + utf8_to_wide(peer.username)));
+    } catch (const RpcError& e) {
+        err = std::to_string(e.code) + " " + e.text;
+        return L"";
+    } catch (const std::exception& e) {
+        connected_ = false;
+        if (client_) { try { client_->close(); } catch (...) {} }
+        err = e.what();
+        return L"";
+    }
+}
+
+bool Worker::finishPassword(const std::wstring& pwd, std::string& err) {
+    try {
+        if (!client_ || !connected_) { err = "未连接"; return false; }
+        Bytes pres = client_->invoke(makeGetPassword());
+        PasswordInfo info;
+        if (!parseAccountPassword(pres, info) || !info.hasPassword) { err = "账号未设置密码"; return false; }
+        Bytes req = makeCheckPassword(info, wide_to_utf8(pwd));
+        Bytes res = client_->invoke(req);
+        SelfUser me;
+        if (parseAuthorization(res, me)) {
+            rt_.logged_in = true;
+            rt_.self_username = utf8_to_wide(me.username);
+            rt_.self_name = utf8_to_wide(me.first_name);
+            save_runtime(rt_);
+            std::lock_guard<std::mutex> lk(snapMtx_);
+            snap_.loggedIn = true;
+            snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
+            snap_.status = L"已登录";
+            clear_qr(snap_);
+            snap_.passwordNeeded = false;
+            return true;
+        }
+        err = "密码校验响应异常";
+        return false;
+    } catch (const RpcError& e) {
+        err = e.text;
+        return false;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+}
+
+void Worker::tick() {
+    if (stop_.load()) return;
+    ULONGLONG nowTick = GetTickCount64();
+    // 启动后自动连接并检查会话
+    if (!autoLoginTried_) {
+        autoLoginTried_ = true;
+        try {
+            if (ensureConnected()) {
+                { std::lock_guard<std::mutex> lk(snapMtx_); snap_.status = L"已连接"; }
+                notify();
+                bool authorized = false;
+                try {
+                    Bytes st = client_->invoke(makeGetState());
+                    authorized = isAuthorizedResult(st);
+                } catch (const std::exception&) {
+                    authorized = false;
+                }
+                if (authorized) {
+                    autoReconnect_ = true;
+                    fetchSelf();
+                    log(L"会话有效");
+                } else {
+                    client_->invalidateAuth();
+                    client_->close();
+                    connected_ = false;
+                    clear_session();
+                    log(L"未登录");
+                }
+            } else {
+                log(L"未连接");
+            }
+        } catch (const std::exception& e) {
+            log(L"连接失败：" + utf8_to_wide(e.what()));
+            connected_ = false;
+            lastFailTick_ = nowTick;
+        }
+        return;
+    }
+    // 断线重连
+    if (!connected_) {
+        if (!autoReconnect_ || nowTick - lastFailTick_ < 15000) return;
+        lastFailTick_ = nowTick;
+        try {
+            if (ensureConnected()) {
+                { std::lock_guard<std::mutex> lk(snapMtx_); snap_.status = snap_.loggedIn ? L"已登录" : L"已连接"; }
+                notify();
+            }
+        } catch (...) {
+            connected_ = false;
+            return;
+        }
+    }
+    // 心跳，同时探测连接是否已失效
+    if (nowTick - lastPingTick_ > 60000) {
+        lastPingTick_ = nowTick;
+        try {
+            client_->invoke(makePingDelay(0, 300));
+        } catch (const RpcError&) {
+            // 服务端错误不影响连接
+        } catch (const std::exception&) {
+            connected_ = false;
+            client_->close();
+            return;
+        }
+    }
+    // 二维码轮询
+    UiSnapshot s = snapshot();
+    if (s.qrVisible) {
+        if (nowTick - lastQrTick_ < 2000) return;
+        lastQrTick_ = nowTick;
+        try {
+            Bytes res = client_->invoke(makeExportLoginToken());
+            SelfUser me;
+            if (parseLoginTokenSuccessAny(res, me)) {
+                rt_.logged_in = true;
+                rt_.self_username = utf8_to_wide(me.username);
+                rt_.self_name = utf8_to_wide(me.first_name);
+                save_runtime(rt_);
+                std::lock_guard<std::mutex> lk(snapMtx_);
+                clear_qr(snap_);
+                snap_.loggedIn = true;
+                snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
+                snap_.status = L"已登录";
+                autoReconnect_ = true;
+                log(L"登录成功");
+                pendingToken_.clear();
+            } else {
+                int64_t exp = 0; Bytes tok;
+                if (parseLoginToken(res, exp, tok)) {
+                    std::lock_guard<std::mutex> lk(snapMtx_);
+                    if (tok != pendingToken_) {
+                        pendingToken_ = tok;
+                        snap_.qrUrl = L"tg://login?token=" + utf8_to_wide(base64url_nopad(tok));
+                        snap_.qrExpires = exp;
+                        log(L"二维码已刷新");
+                    } else {
+                        snap_.qrExpires = exp;
+                    }
+                } else {
+                    int dc = 0; Bytes mtok;
+                    if (parseLoginTokenMigrate(res, dc, mtok)) {
+                        log(L"登录迁移到 DC" + std::to_wstring(dc));
+                        bool imported = false;
+                        try {
+                            imported = importOnDc(dc, mtok, me);
+                        } catch (const RpcError& ie) {
+                            if (ie.text == "SESSION_PASSWORD_NEEDED") {
+                                std::wstring hint;
+                                try {
+                                    Bytes pr = client_->invoke(makeGetPassword());
+                                    PasswordInfo info;
+                                    if (parseAccountPassword(pr, info)) hint = utf8_to_wide(info.hint);
+                                } catch (...) {}
+                                std::lock_guard<std::mutex> lk(snapMtx_);
+                                snap_.qrVisible = false;
+                                snap_.passwordNeeded = true;
+                                snap_.passwordHint = hint;
+                                snap_.status = L"需要两步验证";
+                                pendingToken_.clear();
+                                log(L"需要两步验证密码");
+                                notify();
+                                return;
+                            }
+                            throw;
+                        }
+                        if (imported) {
+                            rt_.logged_in = true;
+                            rt_.self_username = utf8_to_wide(me.username);
+                            rt_.self_name = utf8_to_wide(me.first_name);
+                            save_runtime(rt_);
+                            std::lock_guard<std::mutex> lk(snapMtx_);
+                            clear_qr(snap_);
+                            snap_.loggedIn = true;
+                            snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
+                            snap_.status = L"已登录";
+                            log(L"登录成功");
+                            pendingToken_.clear();
+                        }
+                    }
+                }
+            }
+        } catch (const RpcError& e) {
+            if (e.text == "SESSION_PASSWORD_NEEDED") {
+                std::wstring hint;
+                try {
+                    Bytes pr = client_->invoke(makeGetPassword());
+                    PasswordInfo info;
+                    if (parseAccountPassword(pr, info)) hint = utf8_to_wide(info.hint);
+                } catch (...) {}
+                std::lock_guard<std::mutex> lk(snapMtx_);
+                snap_.qrVisible = false;
+                snap_.passwordNeeded = true;
+                snap_.passwordHint = hint;
+                snap_.status = L"需要两步验证";
+                pendingToken_.clear();
+                log(L"需要两步验证密码");
+            } else if (e.text == "AUTH_KEY_UNREGISTERED" || e.text == "AUTH_KEY_INVALID") {
+                client_->invalidateAuth();
+                client_->close();
+                connected_ = false;
+                pendingToken_.clear();
+                { std::lock_guard<std::mutex> lk(snapMtx_); clear_qr(snap_); snap_.status = L"未登录"; }
+            } else {
+                log(L"登录轮询错误：" + utf8_to_wide(e.text));
+            }
+        } catch (const std::exception& e) {
+            log(L"登录轮询异常：" + utf8_to_wide(e.what()));
+            connected_ = false;
+        }
+        notify();
+        return;
+    }
+    // 定时发送
+    if (rt_.logged_in) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        if (should_send_now(cfg_, rt_, st.wHour, st.wMinute)) {
+            log(L"到达定时发送时间");
+            std::string err;
+            std::wstring res = sendToTarget(cfg_.target, cfg_.message, err);
+            if (!err.empty()) log(L"定时发送失败：" + utf8_to_wide(err));
+            else log(L"定时发送：" + res);
+            notify();
+        }
+    }
+}
+
+} // namespace tgc

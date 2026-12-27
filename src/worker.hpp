@@ -1,0 +1,88 @@
+#pragma once
+#include "config.hpp"
+#include "mtproto.hpp"
+#include "telegram.hpp"
+#include <windows.h>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace tgc {
+
+struct UiSnapshot {
+    std::wstring status = L"未连接";
+    std::wstring account = L"未登录";
+    bool loggedIn = false;
+    bool busy = false;
+    bool qrVisible = false;
+    std::wstring qrUrl;
+    int64_t qrExpires = 0;
+    bool passwordNeeded = false;
+    std::wstring passwordHint;
+    std::wstring nextSend;
+    std::vector<std::wstring> log;
+};
+
+class Worker {
+public:
+    explicit Worker(HWND notifyWnd);
+    ~Worker();
+    Worker(const Worker&) = delete;
+    Worker& operator=(const Worker&) = delete;
+
+    void start();
+    void stop();
+
+    void cmdSave(const AppConfig& cfg);
+    void cmdLogin();
+    void cmdSendNow();
+    void cmdPassword(const std::wstring& pwd);
+    void cmdAppendLog(const std::wstring& line);
+
+    UiSnapshot snapshot();
+    AppConfig configSnapshot();
+
+private:
+    void post(std::function<void()> fn);
+    void run();
+    void tick();
+    void doConnectLogin();
+    void log(const std::wstring& line);
+    void notify();
+    bool ensureConnected();
+    bool importOnDc(int dc, const Bytes& token, SelfUser& me);
+    bool finishPassword(const std::wstring& pwd, std::string& err);
+    void fetchSelf();
+    std::wstring sendToTarget(const std::wstring& target, const std::wstring& message, std::string& err);
+    void updateNextSendLocked();
+
+    HWND hwnd_ = nullptr;
+    std::thread thread_;
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<std::function<void()>> queue_;
+    std::atomic<bool> stop_{ false };
+    std::mutex snapMtx_;
+    UiSnapshot snap_;
+    AppConfig cfg_;
+    AppRuntime rt_;
+    std::unique_ptr<MtProto> client_;
+    bool connected_ = false;
+    bool autoLoginTried_ = false;
+    bool autoLoginOk_ = false;
+    int loginAttempts_ = 0;
+    ULONGLONG lastFailTick_ = 0;
+    ULONGLONG lastQrTick_ = 0;
+    ULONGLONG lastPingTick_ = 0;
+    Bytes pendingToken_;
+    int migrateCount_ = 0;
+    bool autoReconnect_ = false;
+};
+
+} // namespace tgc
