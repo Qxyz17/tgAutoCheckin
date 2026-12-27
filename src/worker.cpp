@@ -22,7 +22,7 @@ Worker::Worker(HWND notifyWnd) : hwnd_(notifyWnd) {
         snap_.loggedIn = true;
         snap_.account = rt_.self_username.empty() ? L"已登录" : (L"@" + rt_.self_username);
     }
-    { std::lock_guard<std::mutex> lk(snapMtx_); updateNextSendLocked(); }
+    { std::lock_guard<std::recursive_mutex> lk(snapMtx_); updateNextSendLocked(); }
 }
 
 Worker::~Worker() { stop(); }
@@ -52,7 +52,7 @@ void Worker::post(std::function<void()> fn) {
 }
 
 UiSnapshot Worker::snapshot() {
-    std::lock_guard<std::mutex> lk(snapMtx_);
+    std::lock_guard<std::recursive_mutex> lk(snapMtx_);
     return snap_;
 }
 
@@ -62,7 +62,7 @@ void Worker::notify() {
 
 void Worker::log(const std::wstring& line) {
     {
-        std::lock_guard<std::mutex> lk(snapMtx_);
+        std::lock_guard<std::recursive_mutex> lk(snapMtx_);
         snap_.log.push_back(now_hms_local() + L"  " + line);
         if (snap_.log.size() > kMaxLogLines) snap_.log.erase(snap_.log.begin());
     }
@@ -79,13 +79,13 @@ void Worker::cmdSave(const AppConfig& cfg) {
     post([this, cfg] {
         cfg_ = cfg;
         if (!save_config(cfg_)) log(L"保存配置失败");
-        { std::lock_guard<std::mutex> lk(snapMtx_); updateNextSendLocked(); }
+        { std::lock_guard<std::recursive_mutex> lk(snapMtx_); updateNextSendLocked(); }
         notify();
     });
 }
 
 AppConfig Worker::configSnapshot() {
-    std::lock_guard<std::mutex> lk(snapMtx_);
+    std::lock_guard<std::recursive_mutex> lk(snapMtx_);
     return cfg_;
 }
 
@@ -115,7 +115,7 @@ void Worker::cmdPassword(const std::wstring& pwd) {
     post([this, pwd] {
         std::string err;
         if (finishPassword(pwd, err)) {
-            { std::lock_guard<std::mutex> lk(snapMtx_); snap_.passwordNeeded = false; snap_.passwordHint.clear(); }
+            { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.passwordNeeded = false; snap_.passwordHint.clear(); }
             log(L"两步验证通过");
         } else {
             log(L"两步验证失败：" + utf8_to_wide(err));
@@ -148,10 +148,10 @@ void Worker::run() {
             if (!queue_.empty()) { fn = std::move(queue_.front()); queue_.pop_front(); }
         }
         if (fn) {
-            { std::lock_guard<std::mutex> lk(snapMtx_); snap_.busy = true; }
+            { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.busy = true; }
             try { fn(); }
             catch (const std::exception& e) { log(L"操作异常：" + utf8_to_wide(e.what())); }
-            { std::lock_guard<std::mutex> lk(snapMtx_); snap_.busy = false; }
+            { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.busy = false; }
             notify();
         }
         try { tick(); }
@@ -189,7 +189,7 @@ void Worker::fetchSelf() {
             rt_.self_username = utf8_to_wide(me.username);
             rt_.self_name = utf8_to_wide(me.first_name);
             save_runtime(rt_);
-            std::lock_guard<std::mutex> lk(snapMtx_);
+            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
             snap_.loggedIn = true;
             snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
             snap_.status = L"已登录";
@@ -210,7 +210,7 @@ void Worker::doConnectLogin() {
             connected_ = false;
         }
         if (!ensureConnected()) { log(L"无法连接 Telegram"); return; }
-        { std::lock_guard<std::mutex> lk(snapMtx_); snap_.status = L"已连接"; clear_qr(snap_); snap_.passwordNeeded = false; }
+        { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.status = L"已连接"; clear_qr(snap_); snap_.passwordNeeded = false; }
         notify();
         Bytes res;
         try {
@@ -229,7 +229,7 @@ void Worker::doConnectLogin() {
                 try {
                     Bytes pr = client_->invoke(makeGetPassword());
                     PasswordInfo info;
-                    if (parseAccountPassword(pr, info)) { std::lock_guard<std::mutex> lk(snapMtx_); snap_.passwordHint = utf8_to_wide(info.hint); }
+                    if (parseAccountPassword(pr, info)) { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.passwordHint = utf8_to_wide(info.hint); }
                 } catch (...) {}
                 log(L"需要两步验证密码");
                 notify();
@@ -239,7 +239,7 @@ void Worker::doConnectLogin() {
         for (int tries = 0; tries < 4 && !stop_.load(); tries++) {
             int64_t exp = 0; Bytes tok;
             if (parseLoginToken(res, exp, tok)) {
-                std::lock_guard<std::mutex> lk(snapMtx_);
+                std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                 snap_.qrVisible = true;
                 snap_.qrUrl = L"tg://login?token=" + utf8_to_wide(base64url_nopad(tok));
                 snap_.qrExpires = exp;
@@ -257,7 +257,7 @@ void Worker::doConnectLogin() {
                     rt_.self_username = utf8_to_wide(me.username);
                     rt_.self_name = utf8_to_wide(me.first_name);
                     save_runtime(rt_);
-                    std::lock_guard<std::mutex> lk(snapMtx_);
+                    std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                     clear_qr(snap_);
                     snap_.loggedIn = true;
                     snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
@@ -334,7 +334,7 @@ std::wstring Worker::sendToTarget(const std::wstring& target, const std::wstring
             }
         }
         {
-            std::lock_guard<std::mutex> lk(snapMtx_);
+            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
             rt_.last_send_date = today_local_date();
             updateNextSendLocked();
         }
@@ -365,7 +365,7 @@ bool Worker::finishPassword(const std::wstring& pwd, std::string& err) {
             rt_.self_username = utf8_to_wide(me.username);
             rt_.self_name = utf8_to_wide(me.first_name);
             save_runtime(rt_);
-            std::lock_guard<std::mutex> lk(snapMtx_);
+            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
             snap_.loggedIn = true;
             snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
             snap_.status = L"已登录";
@@ -392,7 +392,7 @@ void Worker::tick() {
         autoLoginTried_ = true;
         try {
             if (ensureConnected()) {
-                { std::lock_guard<std::mutex> lk(snapMtx_); snap_.status = L"已连接"; }
+                { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.status = L"已连接"; }
                 notify();
                 bool authorized = false;
                 try {
@@ -428,7 +428,7 @@ void Worker::tick() {
         lastFailTick_ = nowTick;
         try {
             if (ensureConnected()) {
-                { std::lock_guard<std::mutex> lk(snapMtx_); snap_.status = snap_.loggedIn ? L"已登录" : L"已连接"; }
+                { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.status = snap_.loggedIn ? L"已登录" : L"已连接"; }
                 notify();
             }
         } catch (...) {
@@ -462,7 +462,7 @@ void Worker::tick() {
                 rt_.self_username = utf8_to_wide(me.username);
                 rt_.self_name = utf8_to_wide(me.first_name);
                 save_runtime(rt_);
-                std::lock_guard<std::mutex> lk(snapMtx_);
+                std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                 clear_qr(snap_);
                 snap_.loggedIn = true;
                 snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
@@ -473,7 +473,7 @@ void Worker::tick() {
             } else {
                 int64_t exp = 0; Bytes tok;
                 if (parseLoginToken(res, exp, tok)) {
-                    std::lock_guard<std::mutex> lk(snapMtx_);
+                    std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                     if (tok != pendingToken_) {
                         pendingToken_ = tok;
                         snap_.qrUrl = L"tg://login?token=" + utf8_to_wide(base64url_nopad(tok));
@@ -497,7 +497,7 @@ void Worker::tick() {
                                     PasswordInfo info;
                                     if (parseAccountPassword(pr, info)) hint = utf8_to_wide(info.hint);
                                 } catch (...) {}
-                                std::lock_guard<std::mutex> lk(snapMtx_);
+                                std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                                 snap_.qrVisible = false;
                                 snap_.passwordNeeded = true;
                                 snap_.passwordHint = hint;
@@ -514,7 +514,7 @@ void Worker::tick() {
                             rt_.self_username = utf8_to_wide(me.username);
                             rt_.self_name = utf8_to_wide(me.first_name);
                             save_runtime(rt_);
-                            std::lock_guard<std::mutex> lk(snapMtx_);
+                            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                             clear_qr(snap_);
                             snap_.loggedIn = true;
                             snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
@@ -533,7 +533,7 @@ void Worker::tick() {
                     PasswordInfo info;
                     if (parseAccountPassword(pr, info)) hint = utf8_to_wide(info.hint);
                 } catch (...) {}
-                std::lock_guard<std::mutex> lk(snapMtx_);
+                std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                 snap_.qrVisible = false;
                 snap_.passwordNeeded = true;
                 snap_.passwordHint = hint;
@@ -545,7 +545,7 @@ void Worker::tick() {
                 client_->close();
                 connected_ = false;
                 pendingToken_.clear();
-                { std::lock_guard<std::mutex> lk(snapMtx_); clear_qr(snap_); snap_.status = L"未登录"; }
+                { std::lock_guard<std::recursive_mutex> lk(snapMtx_); clear_qr(snap_); snap_.status = L"未登录"; }
             } else {
                 log(L"登录轮询错误：" + utf8_to_wide(e.text));
             }

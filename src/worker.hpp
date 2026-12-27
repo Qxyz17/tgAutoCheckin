@@ -68,7 +68,7 @@ private:
     std::condition_variable cv_;
     std::deque<std::function<void()>> queue_;
     std::atomic<bool> stop_{ false };
-    std::mutex snapMtx_;
+    std::recursive_mutex snapMtx_;
     UiSnapshot snap_;
     AppConfig cfg_;
     AppRuntime rt_;
