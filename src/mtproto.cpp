@@ -438,7 +438,7 @@ uint64_t MtProto::sendEncrypted(const Bytes& body, bool contentRelated) {
     put32(plain, (uint32_t)seqno);
     put32(plain, (uint32_t)length);
     plain.insert(plain.end(), body.begin(), body.end());
-    size_t pad = (size_t)(-(int)(plain.size() + 12) % 16 + 12);
+    size_t pad = (size_t)(((-(int)(plain.size() + 12) % 16) + 16) % 16 + 12);
     Bytes padb(pad);
     if (!random_bytes(padb.data(), padb.size())) throw TransportError("rng failed");
     plain.insert(plain.end(), padb.begin(), padb.end());
@@ -603,8 +603,11 @@ void MtProto::dispatchFrame(const Bytes& frame, uint64_t myId, bool& got, Bytes&
                 Reader rr(b); rr.u32();
                 rr.i64(); rr.i64();
                 self->salt_ = rr.i64();
+            } else if (c == 0x347773c5u) { // pong: msg_id(8) + ping_id(8)
+                got = true;
+                result = b;
             }
-            // 其他（pong 等）忽略
+            // 其他忽略
         }
     } walker{ this, myId, serverMid, got, result, retry };
     walker.walk(body);

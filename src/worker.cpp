@@ -163,14 +163,14 @@ void Worker::run() {
 bool Worker::ensureConnected() {
     if (!client_) client_ = std::make_unique<MtProto>();
     if (connected_) return true;
-    AuthState st;
-    st.dc_id = 2;
-    st.host = "149.154.167.51";
-    st.port = 443;
-    if (load_session(st) && st.auth_key.size() == 256) {
+    if (!authLoaded_) {
+        AuthState st;
+        st.dc_id = 2;
+        st.host = "149.154.167.51";
+        st.port = 443;
+        load_session(st);
         client_->setAuth(st);
-    } else {
-        client_->setAuth(st);
+        authLoaded_ = true;
     }
     client_->connect();
     connected_ = true;
@@ -204,10 +204,11 @@ void Worker::fetchSelf() {
 void Worker::doConnectLogin() {
     try {
         autoReconnect_ = true;
-        if (!rt_.logged_in && client_) {
-            client_->invalidateAuth();
-            client_->close();
+        if (!rt_.logged_in) {
+            if (client_) { client_->close(); client_.reset(); }
             connected_ = false;
+            authLoaded_ = false;
+            clear_session();
         }
         if (!ensureConnected()) { log(L"无法连接 Telegram"); return; }
         { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.status = L"已连接"; clear_qr(snap_); snap_.passwordNeeded = false; }
@@ -410,6 +411,11 @@ void Worker::tick() {
                     client_->close();
                     connected_ = false;
                     clear_session();
+                    rt_.logged_in = false;
+                    rt_.self_username.clear();
+                    rt_.self_name.clear();
+                    save_runtime(rt_);
+                    { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.loggedIn = false; snap_.account = L"未登录"; snap_.status = L"未登录"; }
                     log(L"未登录");
                 }
             } else {
@@ -519,6 +525,7 @@ void Worker::tick() {
                             snap_.loggedIn = true;
                             snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
                             snap_.status = L"已登录";
+                            autoReconnect_ = true;
                             log(L"登录成功");
                             pendingToken_.clear();
                         }

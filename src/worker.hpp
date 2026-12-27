@@ -83,6 +83,7 @@ private:
     Bytes pendingToken_;
     int migrateCount_ = 0;
     bool autoReconnect_ = false;
+    bool authLoaded_ = false;
 };
 
 } // namespace tgc

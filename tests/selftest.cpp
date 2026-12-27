@@ -13,6 +13,7 @@ static int failures = 0;
 static Bytes as_bytes(const std::string& s) { return Bytes(s.begin(), s.end()); }
 
 #include "../src/config.hpp"
+#include <windows.h>
 
 static int unit_tests() { std::setvbuf(stdout, nullptr, _IONBF, 0); std::printf("start unit\n");
     CHECK(to_hex(sha1(as_bytes("abc").data(), 3)) == std::string("a9993e364706816aba3e25717850c26c9cd0d89d"), "sha1 abc");
@@ -47,6 +48,11 @@ static int net_test() {
         } catch (const RpcError& e) { std::printf("getstate rpc error %d %s\n", e.code, e.text.c_str()); }
         catch (const std::exception& e) { std::printf("getstate fail %s\n", e.what()); }
         try {
+            auto t0 = GetTickCount64();
+            Bytes pong = m.invoke(makePingDelay(12345, 300));
+            std::printf("ping ctor=0x%08x len=%zu took=%llums\n", pong.size() >= 4 ? rd32(pong.data()) : 0, pong.size(), (unsigned long long)(GetTickCount64() - t0));
+        } catch (const std::exception& e) { std::printf("ping fail: %s\n", e.what()); }
+        try {
             Bytes res = m.invoke(makeExportLoginToken());
             int64_t exp = 0; Bytes tok;
             if (parseLoginToken(res, exp, tok)) {
@@ -68,10 +74,42 @@ static int net_test() {
     return 0;
 }
 
+static int session_test() {
+    wchar_t buf[4096];
+    std::string hex;
+    if (GetEnvironmentVariableW(L"TGC_AUTH_HEX", buf, 4096) > 0) hex = wide_to_utf8(buf);
+    if (hex.empty()) { std::printf("no TGC_AUTH_HEX\n"); return 2; }
+    AuthState st;
+    st.auth_key = from_hex(hex);
+    st.dc_id = GetEnvironmentVariableW(L"TGC_DC", buf, 4096) > 0 ? _wtoi(buf) : 5;
+    if (GetEnvironmentVariableW(L"TGC_HOST", buf, 4096) > 0) st.host = wide_to_utf8(buf);
+    else st.host = "91.108.56.149";
+    st.port = 443;
+    MtProto m;
+    m.setAuth(st);
+    try {
+        m.connect();
+        std::printf("connected dc=%d host=%s\n", st.dc_id, st.host.c_str());
+        try {
+            Bytes gs = m.invoke(makeGetState());
+            std::printf("getstate ctor=0x%08x len=%zu\n", gs.size() >= 4 ? rd32(gs.data()) : 0, gs.size());
+        } catch (const RpcError& e) { std::printf("getstate rpc error %d %s\n", e.code, e.text.c_str()); }
+        try {
+            Bytes me = m.invoke(makeGetSelf());
+            SelfUser u;
+            bool ok = parseUsersFirst(me, u);
+            std::printf("getself ok=%d id=%lld username=%s first=%s len=%zu\n", (int)ok, (long long)u.id, u.username.c_str(), u.first_name.c_str(), me.size());
+        } catch (const RpcError& e) { std::printf("getself rpc error %d %s\n", e.code, e.text.c_str()); }
+        m.close();
+    } catch (const std::exception& e) { std::printf("session test fail: %s\n", e.what()); return 1; }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "unit";
     if (mode == "unit") return unit_tests();
     if (mode == "net") return net_test();
+    if (mode == "session") return session_test();
     return 2;
 }
 
