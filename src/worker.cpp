@@ -340,6 +340,7 @@ std::wstring Worker::sendToTarget(const std::wstring& target, const std::wstring
             updateNextSendLocked();
         }
         save_runtime(rt_);
+        scheduleFailCount_ = 0;
         return L"已发送到 " + (peer.username.empty() ? utf8_to_wide(peer.title) : (L"@" + utf8_to_wide(peer.username)));
     } catch (const RpcError& e) {
         err = std::to_string(e.code) + " " + e.text;
@@ -484,7 +485,6 @@ void Worker::tick() {
                         pendingToken_ = tok;
                         snap_.qrUrl = L"tg://login?token=" + utf8_to_wide(base64url_nopad(tok));
                         snap_.qrExpires = exp;
-                        log(L"二维码已刷新");
                     } else {
                         snap_.qrExpires = exp;
                     }
@@ -568,12 +568,25 @@ void Worker::tick() {
         SYSTEMTIME st;
         GetLocalTime(&st);
         if (should_send_now(cfg_, rt_, st.wHour, st.wMinute)) {
-            log(L"到达定时发送时间");
-            std::string err;
-            std::wstring res = sendToTarget(cfg_.target, cfg_.message, err);
-            if (!err.empty()) log(L"定时发送失败：" + utf8_to_wide(err));
-            else log(L"定时发送：" + res);
-            notify();
+            ULONGLONG cooldown = 30000ULL;
+            if (scheduleFailCount_ > 0) {
+                cooldown = 30000ULL << (scheduleFailCount_ > 4 ? 4 : scheduleFailCount_);
+                if (cooldown > 300000ULL) cooldown = 300000ULL;
+            }
+            if (lastScheduleAttemptTick_ == 0 || nowTick - lastScheduleAttemptTick_ >= cooldown) {
+                lastScheduleAttemptTick_ = nowTick;
+                log(L"到达定时发送时间");
+                std::string err;
+                std::wstring res = sendToTarget(cfg_.target, cfg_.message, err);
+                if (!err.empty()) {
+                    if (scheduleFailCount_ < 8) scheduleFailCount_++;
+                    log(L"定时发送失败：" + utf8_to_wide(err));
+                } else {
+                    scheduleFailCount_ = 0;
+                    log(L"定时发送：" + res);
+                }
+                notify();
+            }
         }
     }
 }

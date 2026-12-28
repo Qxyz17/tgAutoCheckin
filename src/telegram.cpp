@@ -245,14 +245,14 @@ bool parseResolvedPeer(const Bytes& res, Peer& out) {
         int32_t n = r.i32(); if (n == 0x1cb5c415) n = r.i32();
         for (int i = 0; i < n; i++) {
             uint32_t c = r.u32();
-            size_t startRemain = r.remaining() + 4;
+            size_t startRemain = r.remaining();
             if (c == 0x7ad15240u) {
-                Reader rr(r.cur() - 4, startRemain);
+                Reader rr(r.cur() - 4, startRemain + 4);
                 ParsedChannel ch = parse_channel_obj(rr);
                 r.skip(startRemain - rr.remaining());
                 if (ch.id == out.id) { out.title = ch.title; out.username = ch.username; out.access_hash = ch.access_hash; }
             } else {
-                Reader rr(r.cur() - 4, startRemain);
+                Reader rr(r.cur() - 4, startRemain + 4);
                 ObjSkipper sk(rr.cur(), rr.remaining());
                 sk.object();
                 r.skip(startRemain - sk.remaining());
@@ -261,9 +261,9 @@ bool parseResolvedPeer(const Bytes& res, Peer& out) {
         n = r.i32(); if (n == 0x1cb5c415) n = r.i32();
         for (int i = 0; i < n; i++) {
             uint32_t c = r.u32();
-            size_t startRemain = r.remaining() + 4;
+            size_t startRemain = r.remaining();
             if (c == 0xb1b8cc83u) {
-                Reader rr(r.cur() - 4, startRemain);
+                Reader rr(r.cur() - 4, startRemain + 4);
                 ParsedUser u = parse_user_obj(rr);
                 r.skip(startRemain - rr.remaining());
                 if (u.id == out.id) {
@@ -272,7 +272,7 @@ bool parseResolvedPeer(const Bytes& res, Peer& out) {
                     out.access_hash = u.access_hash;
                 }
             } else {
-                Reader rr(r.cur() - 4, startRemain);
+                Reader rr(r.cur() - 4, startRemain + 4);
                 ObjSkipper sk(rr.cur(), rr.remaining());
                 sk.object();
                 r.skip(startRemain - sk.remaining());
@@ -383,8 +383,7 @@ bool parseUsersFirst(const Bytes& res, SelfUser& me) {
         int32_t n = r.i32();
         if (n == 0x1cb5c415) n = r.i32();
         for (int i = 0; i < n; i++) {
-            uint32_t c = r.u32();
-            if (c == 0xb1b8cc83u) {
+            if (r.peek_ctor() == 0xb1b8cc83u) {
                 ParsedUser u = parse_user_obj(r);
                 me = SelfUser{};
                 me.id = u.id;

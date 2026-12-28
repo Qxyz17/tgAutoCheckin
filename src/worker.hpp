@@ -84,6 +84,8 @@ private:
     int migrateCount_ = 0;
     bool autoReconnect_ = false;
     bool authLoaded_ = false;
+    ULONGLONG lastScheduleAttemptTick_ = 0;
+    int scheduleFailCount_ = 0;
 };
 
 } // namespace tgc

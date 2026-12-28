@@ -98,11 +98,34 @@ static int session_test() {
             Bytes me = m.invoke(makeGetSelf());
             SelfUser u;
             bool ok = parseUsersFirst(me, u);
-            std::printf("getself ok=%d id=%lld username=%s first=%s len=%zu\n", (int)ok, (long long)u.id, u.username.c_str(), u.first_name.c_str(), me.size());
+            std::printf("getself ok=%d id=%lld username=%s first=%s len=%zu\n", (int)ok, (long long)u.id, u.username.c_str(), u.first_name.c_str(), me.size()); std::printf("  self hex=%s\n", to_hex(me).c_str());
         } catch (const RpcError& e) { std::printf("getself rpc error %d %s\n", e.code, e.text.c_str()); }
+        const char* probes[] = { "zakadeep_bot", "Qxyz1337" };
+        for (const char* probe : probes) {
+            try {
+                Bytes rr = m.invoke(makeResolveUsername(probe));
+                std::printf("resolve %s len=%zu ctor=0x%08x\n", probe, rr.size(), rr.size() >= 4 ? rd32(rr.data()) : 0); std::printf("  hex=%s\n", to_hex(rr).c_str());
+                Peer p;
+                bool ok = parseResolvedPeer(rr, p);
+                std::printf("  parse ok=%d kind=%d id=%lld access=%lld username=%s title=%s\n", (int)ok, p.kind, (long long)p.id, (long long)p.access_hash, p.username.c_str(), p.title.c_str());
+            } catch (const RpcError& e) { std::printf("resolve %s rpc error %d %s\n", probe, e.code, e.text.c_str()); }
+            catch (const std::exception& e) { std::printf("resolve %s fail %s\n", probe, e.what()); }
+        }
         m.close();
     } catch (const std::exception& e) { std::printf("session test fail: %s\n", e.what()); return 1; }
     return 0;
+}
+
+static int parser_test() {
+    const char* bot = "d97a077f2217515979735e0d0200000015c4b51c0000000015c4b51c0100000083ccb8b12bc000021010000079735e0d02000000ee840197f02ef9270f5a616b61204149202d20407a616b610c7a616b61646565705f626f7400000006f7d182020000001d136b1b664e28570e010808d50b890e493de8a28a43670005000000920000007c3f0c00";
+    const char* self = "15c4b51c0100000083ccb8b17b0400021000000086b916fc010000009cd1315f3e2d1563065178797a313700085178797a313333370000000d38383031383136313134343639000006f7d182020000007e0f6b1b05ac38560f010808b68a1b0173ebed8a28a2981f050000003f708c0049ec316b";
+    Peer p;
+    bool ok = parseResolvedPeer(from_hex(bot), p);
+    std::printf("bot parse ok=%d kind=%d id=%lld access=%lld username=%s title=%s\n", (int)ok, p.kind, (long long)p.id, (long long)p.access_hash, p.username.c_str(), p.title.c_str());
+    SelfUser me;
+    bool ok2 = parseUsersFirst(from_hex(self), me);
+    std::printf("self parse ok=%d id=%lld username=%s first=%s\n", (int)ok2, (long long)me.id, me.username.c_str(), me.first_name.c_str());
+    return (ok && ok2) ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
@@ -110,6 +133,7 @@ int main(int argc, char** argv) {
     if (mode == "unit") return unit_tests();
     if (mode == "net") return net_test();
     if (mode == "session") return session_test();
+    if (mode == "parser") return parser_test();
     return 2;
 }
 
