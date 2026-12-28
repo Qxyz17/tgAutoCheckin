@@ -51,6 +51,8 @@ cmake --build build --target tgAutoCheckin
 
 生成 `build/tgAutoCheckin.exe`（Windows GUI 子系统）。
 
+推送 `v*` 标签或手动触发 `build-release` 工作流时，GitHub Actions 会用 MSVC 构建并运行单元测试，把 `tgAutoCheckin.exe`、压缩包和 `SHA256SUMS.txt` 上传到对应 Release 附件；手动触发的构建只上传工作流产物，不创建 Release。
+
 `-DTGC_BUILD_TESTS=ON`（默认）会额外构建 `tg-selftest`：
 
 ```bat
