@@ -9,6 +9,7 @@ Windows 托盘版 Telegram 定时签到工具，使用 C++17 与 Win32 API，本
 - 固定时间（24 小时制 `HH:MM`）或指定范围 `[开始, 结束]` 内随机取一个分钟，只在范围内触发
 - 每条可选择 IANA 时区（如 `Asia/Shanghai`、`America/New_York`、`UTC`），时间按所选时区计算，支持夏令时
 - 用 Telegram 官方客户端扫码登录，内置 Telegram Desktop 客户端凭据
+- 首次启动且没有 C++ 会话时，自动只读导入旧版 Python TUI 的 Telethon 会话（`%LOCALAPPDATA%\TGCheckin\<session_name>.session`）
 - 二维码过期自动刷新，支持登录令牌跨数据中心迁移
 - 支持两步验证密码（SRP）
 - 每日同一时间只发送一次，当天已发送则跳过
@@ -77,6 +78,7 @@ build\tg-selftest.exe net
 - 每个条目按自己的时区同一自然日只发送一次；发送成功记录在该条目的 `last_send_date`。
 - 固定时间启动时如果已过设定时间且当天未发送，会立即补发一次。
 - 仅当会话有效时执行定时发送；会话失效会在日志显示“未登录”，需要重新扫码。
+- 启动时遇到网络异常只保留本地会话等待重试，只有 Telegram 明确返回 `AUTH_KEY_UNREGISTERED` 或 `AUTH_KEY_INVALID` 才清除会话。
 
 ## 配置文件
 
@@ -86,7 +88,7 @@ build\tg-selftest.exe net
 - `state.json`：`logged_in`、`self_username`、`self_name`
 - `session.json`：MTProto auth key、DC 信息、数据中心列表
 
-旧版单条配置（`target`、`message`、`send_time`）可读取，会自动转为默认本机时区的单条目配置。
+旧版单条配置（`target`、`message`、`send_time`）可读取，会自动转为默认本机时区的单条目配置。旧版 Python TUI 会话若服务器仍然认可则直接复用，不需要重新扫码；已被服务器吊销的会话仍然需要扫码。
 
 删除 `session.json` 后重启即可退出登录，需要重新扫码。
 

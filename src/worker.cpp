@@ -199,7 +199,14 @@ bool Worker::ensureConnected() {
         st.dc_id = 2;
         st.host = "149.154.167.51";
         st.port = 443;
-        load_session(st);
+        if ((!load_session(st) || st.auth_key.size() != 256) && !pythonImportTried_) {
+            pythonImportTried_ = true;
+            // 没有 C++ 会话时尝试复用旧版 Python TUI 的 Telethon 会话
+            if (import_python_session(st)) {
+                save_session(st);
+                log(L"已导入 Python 会话");
+            }
+        }
         client_->setAuth(st);
         authLoaded_ = true;
     }
@@ -285,6 +292,8 @@ void Worker::doConnectLogin() {
             if (parseLoginTokenMigrate(res, dc, mtok)) {
                 SelfUser me;
                 if (importOnDc(dc, mtok, me)) {
+                    if (!save_session(client_->auth())) log(L"保存会话失败");
+                    else log(L"会话已保存");
                     rt_.logged_in = true;
                     rt_.self_username = utf8_to_wide(me.username);
                     rt_.self_name = utf8_to_wide(me.first_name);
@@ -421,17 +430,22 @@ void Worker::tick() {
                 { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.status = L"已连接"; }
                 notify();
                 bool authorized = false;
+                bool authRejected = false;
                 try {
                     Bytes st = client_->invoke(makeGetState());
                     authorized = isAuthorizedResult(st);
+                } catch (const RpcError& e) {
+                    authRejected = (e.text == "AUTH_KEY_UNREGISTERED" || e.text == "AUTH_KEY_INVALID");
+                    authorized = false;
                 } catch (const std::exception&) {
+                    // 网络异常不代表会话失效，保留本地会话等下次重试
                     authorized = false;
                 }
                 if (authorized) {
                     autoReconnect_ = true;
                     fetchSelf();
                     log(L"会话有效");
-                } else {
+                } else if (authRejected) {
                     client_->invalidateAuth();
                     client_->close();
                     connected_ = false;
@@ -442,6 +456,12 @@ void Worker::tick() {
                     save_runtime(rt_);
                     { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.loggedIn = false; snap_.account = L"未登录"; snap_.status = L"未登录"; }
                     log(L"未登录");
+                } else {
+                    autoReconnect_ = true;
+                    client_->close();
+                    connected_ = false;
+                    lastFailTick_ = nowTick;
+                    log(L"连接失败，保留本地会话");
                 }
             } else {
                 log(L"未连接");
@@ -540,6 +560,8 @@ void Worker::tick() {
                             throw;
                         }
                         if (imported) {
+                            if (!save_session(client_->auth())) log(L"保存会话失败");
+                            else log(L"会话已保存");
                             rt_.logged_in = true;
                             rt_.self_username = utf8_to_wide(me.username);
                             rt_.self_name = utf8_to_wide(me.first_name);

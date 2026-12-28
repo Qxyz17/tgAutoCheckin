@@ -266,4 +266,73 @@ void clear_session() {
     DeleteFileW(session_path().c_str());
 }
 
+bool import_python_session(AuthState& st) {
+    // 旧版 Python TUI 的 Telethon SQLite 会话，只读打开不干扰原程序
+    wchar_t base[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring oldDir = std::wstring(base) + L"\\TGCheckin";
+    std::string raw = read_file_utf8(oldDir + L"\\config.json");
+    std::wstring name = L"tg_checkin";
+    if (!raw.empty()) {
+        try {
+            auto j = nlohmann::json::parse(raw);
+            if (j.contains("session_name") && j["session_name"].is_string()) name = utf8_to_wide(j["session_name"].get<std::string>());
+        } catch (...) {}
+    }
+    if (name.empty() || name.find(L"..") != std::wstring::npos || name.find(L'\\') != std::wstring::npos) return false;
+    std::wstring dbPath = oldDir + L"\\" + name + L".session";
+    if (GetFileAttributesW(dbPath.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+
+    HMODULE mod = LoadLibraryW(L"winsqlite3.dll");
+    if (!mod) return false;
+    using OpenFn = int(__cdecl*)(const char*, void**, int, const char*);
+    using CloseFn = int(__cdecl*)(void*);
+    using PrepareFn = int(__cdecl*)(void*, const char*, int, void**, const char**);
+    using StepFn = int(__cdecl*)(void*);
+    using ColumnIntFn = int(__cdecl*)(void*, int);
+    using ColumnTextFn = const unsigned char*(__cdecl*)(void*, int);
+    using ColumnBytesFn = const void*(__cdecl*)(void*, int);
+    using ColumnSizeFn = int(__cdecl*)(void*, int);
+    using FinalizeFn = int(__cdecl*)(void*);
+    auto fnOpen = (OpenFn)GetProcAddress(mod, "sqlite3_open_v2");
+    auto fnClose = (CloseFn)GetProcAddress(mod, "sqlite3_close");
+    auto fnPrepare = (PrepareFn)GetProcAddress(mod, "sqlite3_prepare_v2");
+    auto fnStep = (StepFn)GetProcAddress(mod, "sqlite3_step");
+    auto fnColInt = (ColumnIntFn)GetProcAddress(mod, "sqlite3_column_int");
+    auto fnColText = (ColumnTextFn)GetProcAddress(mod, "sqlite3_column_text");
+    auto fnColBytes = (ColumnBytesFn)GetProcAddress(mod, "sqlite3_column_blob");
+    auto fnColSize = (ColumnSizeFn)GetProcAddress(mod, "sqlite3_column_bytes");
+    auto fnFinalize = (FinalizeFn)GetProcAddress(mod, "sqlite3_finalize");
+    bool ok = false;
+    void* db = nullptr;
+    if (fnOpen && fnClose && fnPrepare && fnStep && fnColInt && fnColText && fnColBytes && fnColSize && fnFinalize) {
+        std::string utf8 = wide_to_utf8(dbPath);
+        if (fnOpen(utf8.c_str(), &db, 1, nullptr) == 0 && db) {
+            void* stmt = nullptr;
+            const char* sql = "SELECT dc_id, server_address, port, auth_key FROM sessions LIMIT 1";
+            if (fnPrepare(db, sql, -1, &stmt, nullptr) == 0 && stmt) {
+                if (fnStep(stmt) == 100) {
+                    int dc = fnColInt(stmt, 0);
+                    const unsigned char* host = fnColText(stmt, 1);
+                    int port = fnColInt(stmt, 2);
+                    const unsigned char* key = (const unsigned char*)fnColBytes(stmt, 3);
+                    int keyLen = fnColSize(stmt, 3);
+                    if (dc >= 1 && dc <= 5 && host && port > 0 && key && keyLen == 256) {
+                        st.dc_id = dc;
+                        st.host = (const char*)host;
+                        st.port = port;
+                        st.auth_key.assign(key, key + keyLen);
+                        ok = true;
+                    }
+                }
+                fnFinalize(stmt);
+            }
+        }
+        if (db) fnClose(db);
+    }
+    FreeLibrary(mod);
+    return ok;
+}
+
 } // namespace tgc

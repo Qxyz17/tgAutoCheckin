@@ -213,6 +213,13 @@ static int config_test() {
     return (back.entries.size() == 2 && back.entries[1].zone == L"America/New_York" && back.entries[1].random_time) ? 0 : 1;
 }
 
+static int pyimport_test() {
+    AuthState st;
+    bool ok = import_python_session(st);
+    std::printf("import ok=%d dc=%d host=%s port=%d keylen=%zu\n", (int)ok, st.dc_id, st.host.c_str(), st.port, st.auth_key.size());
+    return ok && st.auth_key.size() == 256 ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "unit";
     if (mode == "unit") return unit_tests();
@@ -220,6 +227,7 @@ int main(int argc, char** argv) {
     if (mode == "session") return session_test();
     if (mode == "parser") return parser_test();
     if (mode == "config") return config_test();
+    if (mode == "pyimport") return pyimport_test();
     return 2;
 }
 

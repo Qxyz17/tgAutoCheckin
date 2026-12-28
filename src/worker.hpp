@@ -87,6 +87,7 @@ private:
     int migrateCount_ = 0;
     bool autoReconnect_ = false;
     bool authLoaded_ = false;
+    bool pythonImportTried_ = false;
     ULONGLONG lastScheduleAttemptTick_ = 0;
     std::map<std::string, int> failCount_;
     std::map<std::string, ULONGLONG> nextAttemptTick_;

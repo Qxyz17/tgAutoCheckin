@@ -44,6 +44,7 @@ bool save_runtime(const AppRuntime& st);
 bool load_session(AuthState& st);
 bool save_session(const AuthState& st);
 void clear_session();
+bool import_python_session(AuthState& st);
 
 bool parse_time_hhmm(const std::wstring& s, int& hh, int& mm);
 std::wstring today_local_date();
