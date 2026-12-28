@@ -84,6 +84,7 @@ static void clear_qr(UiSnapshot& s) {
 
 void Worker::cmdSave(const AppConfig& cfg) {
     post([this, cfg] {
+        const AppConfig oldCfg = cfg_;
         cfg_ = cfg;
         if (cfg_.entries.empty()) {
             Entry en;
@@ -91,7 +92,25 @@ void Worker::cmdSave(const AppConfig& cfg) {
             en.zone = current_zone_key();
             cfg_.entries.push_back(en);
         }
-        normalizeEntriesLocked();
+        {
+            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
+            for (auto& en : cfg_.entries) {
+                bool scheduleChanged = true;
+                for (const auto& old : oldCfg.entries) {
+                    if (old.id == en.id) {
+                        en.last_send_date = old.last_send_date;
+                        scheduleChanged = old.random_time != en.random_time || old.start_time != en.start_time
+                            || old.end_time != en.end_time || old.zone != en.zone;
+                        if (!scheduleChanged && en.planned_utc == 0) en.planned_utc = old.planned_utc;
+                        break;
+                    }
+                }
+                if (scheduleChanged || en.planned_utc == 0) {
+                    en.planned_utc = plan_entry_utc(en.zone, en.random_time, en.start_time, en.end_time, en.last_send_date, 0, now_unix_seconds());
+                }
+            }
+            updateNextSendLocked();
+        }
         if (!save_config(cfg_)) log(L"保存配置失败");
         { std::lock_guard<std::recursive_mutex> lk(snapMtx_); updateNextSendLocked(); }
         log(L"配置已保存");
@@ -509,6 +528,8 @@ void Worker::tick() {
             Bytes res = client_->invoke(makeExportLoginToken());
             SelfUser me;
             if (parseLoginTokenSuccessAny(res, me)) {
+                if (!save_session(client_->auth())) log(L"保存会话失败");
+                else log(L"会话已保存");
                 rt_.logged_in = true;
                 rt_.self_username = utf8_to_wide(me.username);
                 rt_.self_name = utf8_to_wide(me.first_name);
