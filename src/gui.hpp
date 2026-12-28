@@ -1,5 +1,6 @@
 #pragma once
 #include "config.hpp"
+#include "scheduler.hpp"
 #include "worker.hpp"
 #include <windows.h>
 #include <shellapi.h>
@@ -30,15 +31,32 @@ private:
     void appendLog();
     void setDpiAware();
 
+    void fillZoneCombo();
+    void fillEntryList();
+    void loadEntryToUi(int index);
+    void captureEntryFromUi(int index);
+    void updateModeUi();
+    void onListSelChange();
+    void onAddEntry();
+    void onDeleteEntry();
+
     HINSTANCE inst_;
     HWND hwnd_ = nullptr;
     HICON icon_ = nullptr;
     HFONT font_ = nullptr;
     HFONT fontBold_ = nullptr;
     HFONT fontMono_ = nullptr;
+    HWND list_ = nullptr;
+    HWND addBtn_ = nullptr;
+    HWND delBtn_ = nullptr;
     HWND target_ = nullptr;
     HWND message_ = nullptr;
     HWND time_ = nullptr;
+    HWND end_ = nullptr;
+    HWND endLabel_ = nullptr;
+    HWND radioFixed_ = nullptr;
+    HWND radioRandom_ = nullptr;
+    HWND zoneCombo_ = nullptr;
     HWND saveBtn_ = nullptr;
     HWND loginBtn_ = nullptr;
     HWND sendBtn_ = nullptr;
@@ -59,6 +77,10 @@ private:
     size_t lastLogCount_ = 0;
     std::wstring lastLogText_;
     bool passwordShown_ = false;
+    std::vector<Entry> entries_;
+    std::vector<ZoneOption> zones_;
+    int selected_ = -1;
+    bool loading_ = false;
 };
 
 } // namespace tgc

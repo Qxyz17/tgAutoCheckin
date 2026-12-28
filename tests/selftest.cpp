@@ -1,4 +1,4 @@
-﻿#include "../src/util.hpp"
+#include "../src/util.hpp"
 #include "../src/mtproto.hpp"
 #include "../src/telegram.hpp"
 #include <cstdio>
@@ -13,7 +13,67 @@ static int failures = 0;
 static Bytes as_bytes(const std::string& s) { return Bytes(s.begin(), s.end()); }
 
 #include "../src/config.hpp"
+#include "../src/scheduler.hpp"
 #include <windows.h>
+
+static int64_t utc_of(int y, int mo, int d, int h, int mi) {
+    SYSTEMTIME st{};
+    st.wYear = y; st.wMonth = mo; st.wDay = d; st.wHour = h; st.wMinute = mi;
+    FILETIME ft{};
+    SystemTimeToFileTime(&st, &ft);
+    ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+    return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000000ULL);
+}
+
+static int scheduler_tests() {
+    auto zones = available_zones();
+    CHECK(zones.size() >= 100, "zone list loaded");
+    CHECK(zone_short_label(L"Asia/Shanghai").find(L"UTC+08:00") != std::wstring::npos, "shanghai label offset");
+    CHECK(zone_short_label(L"America/New_York").find(L"UTC-05:00") != std::wstring::npos, "new york label offset");
+    int64_t u = 0;
+    CHECK(plan_utc_for_minute(L"Asia/Shanghai", L"2026-12-28", 9 * 60, u) && u == utc_of(2026, 12, 28, 1, 0), "shanghai 09:00 is 01:00 UTC");
+    SYSTEMTIME local{};
+    CHECK(utc_to_zone(L"Asia/Shanghai", u, local) && local.wHour == 9 && local.wMinute == 0 && local.wDay == 28, "shanghai roundtrip");
+    CHECK(plan_utc_for_minute(L"America/New_York", L"2026-07-01", 9 * 60, u) && u == utc_of(2026, 7, 1, 13, 0), "new york summer EDT 09:00 is 13:00 UTC");
+    CHECK(plan_utc_for_minute(L"America/New_York", L"2026-01-15", 9 * 60, u) && u == utc_of(2026, 1, 15, 14, 0), "new york winter EST 09:00 is 14:00 UTC");
+    CHECK(plan_utc_for_minute(L"Europe/London", L"2026-07-01", 9 * 60, u) && u == utc_of(2026, 7, 1, 8, 0), "london BST 09:00 is 08:00 UTC");
+    CHECK(plan_utc_for_minute(L"UTC", L"2026-12-28", 9 * 60, u) && u == utc_of(2026, 12, 28, 9, 0), "utc 09:00");
+    // 2026-03-08 02:30 在纽约不存在（夏令时跳到 03:00）
+    CHECK(plan_utc_for_minute(L"America/New_York", L"2026-03-08", 2 * 60 + 30, u), "dst gap still resolves");
+    CHECK(utc_to_zone(L"America/New_York", u, local) && local.wHour == 3 && local.wMinute == 0, "dst gap shifts to 03:00");
+
+    int64_t now = utc_of(2026, 12, 28, 0, 0); // 上海 08:00
+    int64_t p = plan_entry_utc(L"Asia/Shanghai", false, L"09:00", L"09:00", L"", 0, now);
+    CHECK(p == utc_of(2026, 12, 28, 1, 0), "fixed today 09:00 planned");
+    p = plan_entry_utc(L"Asia/Shanghai", false, L"09:00", L"09:00", L"", p, now);
+    CHECK(p == utc_of(2026, 12, 28, 1, 0), "existing plan kept");
+    p = plan_entry_utc(L"Asia/Shanghai", false, L"09:00", L"09:00", L"2026-12-28", 0, now);
+    CHECK(p == utc_of(2026, 12, 29, 1, 0), "sent today plans tomorrow");
+    for (int i = 0; i < 32; i++) {
+        int64_t r = plan_entry_utc(L"Asia/Shanghai", true, L"09:00", L"09:30", L"", 0, now);
+        SYSTEMTIME rl{};
+        bool ok = utc_to_zone(L"Asia/Shanghai", r, rl) && rl.wYear == 2026 && rl.wMonth == 12 && rl.wDay == 28 && rl.wHour == 9 && rl.wMinute >= 0 && rl.wMinute <= 30;
+        if (!ok) { CHECK(false, "random within 09:00-09:30"); break; }
+        if (i == 31) CHECK(true, "random within 09:00-09:30");
+    }
+    // 落在范围内但未到计划时间不触发；过了计划时间且仍在范围内触发
+    Entry en;
+    en.zone = L"Asia/Shanghai"; en.random_time = true; en.start_time = L"09:00"; en.end_time = L"09:30";
+    en.planned_utc = utc_of(2026, 12, 28, 1, 10); // 09:10
+    CHECK(!should_fire_entry(en, utc_of(2026, 12, 28, 1, 5)), "random not yet due");
+    CHECK(should_fire_entry(en, utc_of(2026, 12, 28, 1, 12)), "random due in window");
+    CHECK(!should_fire_entry(en, utc_of(2026, 12, 28, 1, 40)), "random past window not fired");
+    en.random_time = false; en.start_time = L"09:00"; en.end_time = L"09:00"; en.planned_utc = utc_of(2026, 12, 28, 1, 0);
+    CHECK(should_fire_entry(en, utc_of(2026, 12, 28, 3, 0)), "fixed catch-up after missed time");
+    CHECK(!should_fire_entry(en, utc_of(2026, 12, 28, 0, 30)), "fixed not before time");
+    en.last_send_date = L"2026-12-28";
+    CHECK(!should_fire_entry(en, utc_of(2026, 12, 28, 3, 0)), "already sent today skipped");
+    // 跨时区：现在上海 08:00 = 纽约前一天 19:00，纽约 09:00 应安排到当天纽约日期
+    int64_t pny = plan_entry_utc(L"America/New_York", false, L"09:00", L"09:00", L"", 0, now);
+    SYSTEMTIME nl{};
+    CHECK(utc_to_zone(L"America/New_York", pny, nl) && nl.wDay == 27 && nl.wHour == 9 && nl.wMonth == 12, "zone-local date used for planning");
+    return failures == 0 ? 0 : 1;
+}
 
 static int unit_tests() { std::setvbuf(stdout, nullptr, _IONBF, 0); std::printf("start unit\n");
     CHECK(to_hex(sha1(as_bytes("abc").data(), 3)) == std::string("a9993e364706816aba3e25717850c26c9cd0d89d"), "sha1 abc");
@@ -29,6 +89,7 @@ static int unit_tests() { std::setvbuf(stdout, nullptr, _IONBF, 0); std::printf(
     CHECK(r.size() == 1 && r[0] == 15, "modpow");
     CHECK(bn_cmp_be(Bytes{ 0, 5 }, Bytes{ 5 }) == 0, "bn_cmp");
     CHECK(base64url_nopad(Bytes{ 1, 2, 3 }) == std::string("AQID"), "b64url");
+    scheduler_tests();
     return failures == 0 ? 0 : 1;
 }
 
@@ -128,15 +189,39 @@ static int parser_test() {
     return (ok && ok2) ? 0 : 1;
 }
 
+static int config_test() {
+    AppConfig cfg;
+    bool loaded = load_config(cfg);
+    std::printf("loaded=%d entries=%zu\n", (int)loaded, cfg.entries.size());
+    if (!cfg.entries.empty()) {
+        const Entry& e = cfg.entries[0];
+        std::printf("first target=%s message=%s random=%d start=%s end=%s zone=%s planned=%lld\n", wide_to_utf8(e.target).c_str(), wide_to_utf8(e.message).c_str(), (int)e.random_time, wide_to_utf8(e.start_time).c_str(), wide_to_utf8(e.end_time).c_str(), wide_to_utf8(e.zone).c_str(), (long long)e.planned_utc);
+    }
+    Entry e2;
+    e2.id = make_entry_id();
+    e2.target = L"@second_bot";
+    e2.message = L"/hello world";
+    e2.random_time = true;
+    e2.start_time = L"22:00";
+    e2.end_time = L"22:30";
+    e2.zone = L"America/New_York";
+    cfg.entries.push_back(e2);
+    if (!save_config(cfg)) { std::printf("save failed\n"); return 1; }
+    AppConfig back;
+    load_config(back);
+    std::printf("reloaded entries=%zu second zone=%s random=%d\n", back.entries.size(), back.entries.size() > 1 ? wide_to_utf8(back.entries[1].zone).c_str() : "", back.entries.size() > 1 ? (int)back.entries[1].random_time : -1);
+    return (back.entries.size() == 2 && back.entries[1].zone == L"America/New_York" && back.entries[1].random_time) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string mode = argc > 1 ? argv[1] : "unit";
     if (mode == "unit") return unit_tests();
     if (mode == "net") return net_test();
     if (mode == "session") return session_test();
     if (mode == "parser") return parser_test();
+    if (mode == "config") return config_test();
     return 2;
 }
-
 
 
 

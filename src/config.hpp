@@ -1,20 +1,31 @@
 #pragma once
 #include <string>
 #include <cstdint>
+#include <vector>
 
 #include "mtproto.hpp"
 
 namespace tgc {
 
-struct AppConfig {
+// 每天发送一次条目：固定 HH:MM 或 [start, end] 分钟内随机
+struct Entry {
+    std::string id;
     std::wstring target = L"@zakadeep_bot";
     std::wstring message = L"/checkin";
-    std::wstring send_time = L"09:00";
+    bool random_time = false;
+    std::wstring start_time = L"09:00";
+    std::wstring end_time = L"09:30";
+    std::wstring zone = L"Asia/Shanghai";
+    std::wstring last_send_date; // 该条目上次发送的日期，按条目时区
+    int64_t planned_utc = 0;     // 当前计划的发送 UTC 秒；0 表示未安排
+};
+
+struct AppConfig {
+    std::vector<Entry> entries;
     bool catch_up = false;
 };
 
 struct AppRuntime {
-    std::wstring last_send_date; // YYYY-MM-DD 本地时间
     bool logged_in = false;
     std::wstring self_username;
     std::wstring self_name;
@@ -37,8 +48,7 @@ void clear_session();
 bool parse_time_hhmm(const std::wstring& s, int& hh, int& mm);
 std::wstring today_local_date();
 std::wstring now_local_hhmm();
-
-// 返回下一次需要触发的本地时间，以及今天是否还需要发送
-bool should_send_now(const AppConfig& cfg, const AppRuntime& rt, int now_hh, int now_mm);
+std::string make_entry_id();
+int random_minute_inclusive(int start_minute, int end_minute);
 
 } // namespace tgc

@@ -1,4 +1,5 @@
 #include "worker.hpp"
+#include "scheduler.hpp"
 #include "util.hpp"
 #include <cstdio>
 #include <ctime>
@@ -17,6 +18,12 @@ static std::wstring now_hms_local() {
 
 Worker::Worker(HWND notifyWnd) : hwnd_(notifyWnd) {
     load_config(cfg_);
+    if (cfg_.entries.empty()) {
+        Entry en;
+        en.id = make_entry_id();
+        en.zone = current_zone_key();
+        cfg_.entries.push_back(en);
+    }
     load_runtime(rt_);
     if (rt_.logged_in) {
         snap_.loggedIn = true;
@@ -78,8 +85,16 @@ static void clear_qr(UiSnapshot& s) {
 void Worker::cmdSave(const AppConfig& cfg) {
     post([this, cfg] {
         cfg_ = cfg;
+        if (cfg_.entries.empty()) {
+            Entry en;
+            en.id = make_entry_id();
+            en.zone = current_zone_key();
+            cfg_.entries.push_back(en);
+        }
+        normalizeEntriesLocked();
         if (!save_config(cfg_)) log(L"保存配置失败");
         { std::lock_guard<std::recursive_mutex> lk(snapMtx_); updateNextSendLocked(); }
+        log(L"配置已保存");
         notify();
     });
 }
@@ -99,12 +114,11 @@ void Worker::cmdLogin() {
     });
 }
 
-void Worker::cmdSendNow() {
-    post([this] {
-        AppConfig cfg = cfg_;
-        log(L"立即发送到 " + cfg.target);
+void Worker::cmdSendNow(const std::wstring& target, const std::wstring& message) {
+    post([this, target, message] {
+        log(L"立即发送到 " + target);
         std::string err;
-        std::wstring res = sendToTarget(cfg.target, cfg.message, err);
+        std::wstring res = sendToTarget(target, message, err);
         if (!err.empty()) log(L"发送失败：" + utf8_to_wide(err));
         else log(res);
         notify();
@@ -124,16 +138,33 @@ void Worker::cmdPassword(const std::wstring& pwd) {
     });
 }
 
+void Worker::normalizeEntriesLocked() {
+    int64_t now = now_unix_seconds();
+    for (auto& en : cfg_.entries) {
+        if (en.id.empty()) en.id = make_entry_id();
+        en.planned_utc = plan_entry_utc(en.zone, en.random_time, en.start_time, en.end_time, en.last_send_date, en.planned_utc, now);
+    }
+}
+
+bool Worker::ensureEntryPlannedLocked(Entry& en, int64_t now_utc) {
+    if (en.planned_utc == 0) en.planned_utc = plan_entry_utc(en.zone, en.random_time, en.start_time, en.end_time, en.last_send_date, 0, now_utc);
+    return en.planned_utc != 0;
+}
+
 void Worker::updateNextSendLocked() {
-    int hh = 0, mm = 0;
-    if (!parse_time_hhmm(cfg_.send_time, hh, mm)) { snap_.nextSend.clear(); return; }
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    int now = st.wHour * 60 + st.wMinute;
-    bool sentToday = rt_.last_send_date == today_local_date();
-    bool today = !sentToday && now <= hh * 60 + mm;
-    wchar_t buf[64];
-    swprintf_s(buf, L"%s %02d:%02d", today ? L"今天" : L"明天", hh, mm);
+    int64_t now = now_unix_seconds();
+    std::wstring next;
+    int64_t best = 0;
+    for (auto& en : cfg_.entries) {
+        ensureEntryPlannedLocked(en, now);
+        if (en.planned_utc != 0 && (best == 0 || en.planned_utc < best)) { best = en.planned_utc; next = en.target; }
+    }
+    if (best == 0) { snap_.nextSend.clear(); return; }
+    SYSTEMTIME local{};
+    if (!utc_to_zone(current_zone_key(), best, local)) { snap_.nextSend.clear(); return; }
+    wchar_t buf[128];
+    swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d%s", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute,
+        next.empty() ? L"" : (L"  " + next).c_str());
     snap_.nextSend = buf;
 }
 
@@ -334,13 +365,6 @@ std::wstring Worker::sendToTarget(const std::wstring& target, const std::wstring
                 return L"";
             }
         }
-        {
-            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
-            rt_.last_send_date = today_local_date();
-            updateNextSendLocked();
-        }
-        save_runtime(rt_);
-        scheduleFailCount_ = 0;
         return L"已发送到 " + (peer.username.empty() ? utf8_to_wide(peer.title) : (L"@" + utf8_to_wide(peer.username)));
     } catch (const RpcError& e) {
         err = std::to_string(e.code) + " " + e.text;
@@ -565,30 +589,54 @@ void Worker::tick() {
     }
     // 定时发送
     if (rt_.logged_in) {
-        SYSTEMTIME st;
-        GetLocalTime(&st);
-        if (should_send_now(cfg_, rt_, st.wHour, st.wMinute)) {
+        int64_t nowUtc = (int64_t)time(nullptr);
+        bool dirty = false;
+        for (auto& en : cfg_.entries) {
+            if (!ensureEntryPlannedLocked(en, nowUtc)) continue;
+            if (nowUtc < en.planned_utc) continue;
+            if (en.last_send_date == today_for_zone(en.zone)) { en.planned_utc = 0; ensureEntryPlannedLocked(en, nowUtc); continue; }
+            if (!should_fire_entry(en, nowUtc)) {
+                // 随机窗口已过仍未发送，顺延到下一个可安排时段
+                en.planned_utc = 0;
+                ensureEntryPlannedLocked(en, nowUtc);
+                continue;
+            }
             ULONGLONG cooldown = 30000ULL;
-            if (scheduleFailCount_ > 0) {
-                cooldown = 30000ULL << (scheduleFailCount_ > 4 ? 4 : scheduleFailCount_);
+            auto fi = failCount_.find(en.id);
+            int fails = fi == failCount_.end() ? 0 : fi->second;
+            if (fails > 0) {
+                cooldown = 30000ULL << (fails > 4 ? 4 : fails);
                 if (cooldown > 300000ULL) cooldown = 300000ULL;
             }
-            if (lastScheduleAttemptTick_ == 0 || nowTick - lastScheduleAttemptTick_ >= cooldown) {
-                lastScheduleAttemptTick_ = nowTick;
-                log(L"到达定时发送时间");
-                std::string err;
-                std::wstring res = sendToTarget(cfg_.target, cfg_.message, err);
-                if (!err.empty()) {
-                    if (scheduleFailCount_ < 8) scheduleFailCount_++;
-                    log(L"定时发送失败：" + utf8_to_wide(err));
-                } else {
-                    scheduleFailCount_ = 0;
-                    log(L"定时发送：" + res);
-                }
-                notify();
+            auto ti = nextAttemptTick_.find(en.id);
+            if (ti != nextAttemptTick_.end() && nowTick < ti->second) continue;
+            nextAttemptTick_[en.id] = nowTick + cooldown;
+            log(L"到达定时发送时间：" + en.target);
+            std::string err;
+            std::wstring res = sendToTarget(en.target, en.message, err);
+            if (!err.empty()) {
+                if (fails < 8) failCount_[en.id] = fails + 1;
+                std::wstring msg = L"定时发送失败：" + utf8_to_wide(err);
+                auto li = lastFailMessage_.find(en.id);
+                if (li == lastFailMessage_.end() || li->second != msg) { lastFailMessage_[en.id] = msg; log(msg); }
+            } else {
+                failCount_[en.id] = 0;
+                lastFailMessage_.erase(en.id);
+                en.last_send_date = today_for_zone(en.zone);
+                en.planned_utc = 0;
+                ensureEntryPlannedLocked(en, nowUtc);
+                dirty = true;
+                log(L"定时发送：" + res);
             }
+            notify();
+        }
+        if (dirty) {
+            { std::lock_guard<std::recursive_mutex> lk(snapMtx_); normalizeEntriesLocked(); updateNextSendLocked(); }
+            save_config(cfg_);
+            notify();
         }
     }
+    return;
 }
 
 } // namespace tgc

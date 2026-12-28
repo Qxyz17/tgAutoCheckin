@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "scheduler.hpp"
 #include "util.hpp"
 #include "mtproto.hpp"
 #include <nlohmann/json.hpp>
@@ -49,16 +50,20 @@ static std::string read_file_utf8(const std::wstring& path) {
 }
 
 static bool write_file_utf8(const std::wstring& path, const std::string& s) {
-    std::wstring tmp = path + L".tmp";
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wrote = 0;
     BOOL ok = WriteFile(h, s.data(), (DWORD)s.size(), &wrote, nullptr);
     FlushFileBuffers(h);
     CloseHandle(h);
-    if (!ok || wrote != s.size()) { DeleteFileW(tmp.c_str()); return false; }
-    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
-    return true;
+    return ok && wrote == s.size();
+}
+
+static std::wstring normalize_zone(const std::wstring& z) {
+    for (const auto& o : available_zones()) {
+        if (_wcsicmp(o.key.c_str(), z.c_str()) == 0) return o.key;
+    }
+    return L"Asia/Shanghai";
 }
 
 bool load_config(AppConfig& cfg) {
@@ -66,10 +71,44 @@ bool load_config(AppConfig& cfg) {
     if (raw.empty()) return false;
     try {
         auto j = nlohmann::json::parse(raw);
-        if (j.contains("target") && j["target"].is_string()) cfg.target = utf8_to_wide(j["target"].get<std::string>());
-        if (j.contains("message") && j["message"].is_string()) cfg.message = utf8_to_wide(j["message"].get<std::string>());
-        if (j.contains("send_time") && j["send_time"].is_string()) cfg.send_time = utf8_to_wide(j["send_time"].get<std::string>());
         if (j.contains("catch_up") && j["catch_up"].is_boolean()) cfg.catch_up = j["catch_up"].get<bool>();
+        cfg.entries.clear();
+        if (j.contains("entries") && j["entries"].is_array()) {
+            for (const auto& e : j["entries"]) {
+                if (!e.is_object()) continue;
+                Entry en;
+                en.id = e.value("id", std::string());
+                if (e.contains("target") && e["target"].is_string()) en.target = utf8_to_wide(e["target"].get<std::string>());
+                if (e.contains("message") && e["message"].is_string()) en.message = utf8_to_wide(e["message"].get<std::string>());
+                if (e.contains("random_time") && e["random_time"].is_boolean()) en.random_time = e["random_time"].get<bool>();
+                if (e.contains("start_time") && e["start_time"].is_string()) en.start_time = utf8_to_wide(e["start_time"].get<std::string>());
+                if (e.contains("end_time") && e["end_time"].is_string()) en.end_time = utf8_to_wide(e["end_time"].get<std::string>());
+                if (e.contains("fixed_time") && e["fixed_time"].is_string()) {
+                    en.start_time = utf8_to_wide(e["fixed_time"].get<std::string>());
+                    en.random_time = false;
+                }
+                if (e.contains("zone") && e["zone"].is_string()) en.zone = utf8_to_wide(e["zone"].get<std::string>());
+                if (e.contains("last_send_date") && e["last_send_date"].is_string()) en.last_send_date = utf8_to_wide(e["last_send_date"].get<std::string>());
+                if (e.contains("planned_utc") && e["planned_utc"].is_number_integer()) en.planned_utc = e["planned_utc"].get<int64_t>();
+                en.zone = normalize_zone(en.zone);
+                if (en.id.empty()) en.id = make_entry_id();
+                if (!en.random_time) en.end_time = en.start_time;
+                cfg.entries.push_back(en);
+            }
+        }
+        // 旧版单条配置：target/message/send_time
+        if (cfg.entries.empty() && j.contains("target") && j["target"].is_string()) {
+            Entry en;
+            en.id = make_entry_id();
+            en.target = utf8_to_wide(j["target"].get<std::string>());
+            if (j.contains("message") && j["message"].is_string()) en.message = utf8_to_wide(j["message"].get<std::string>());
+            if (j.contains("send_time") && j["send_time"].is_string()) {
+                en.start_time = utf8_to_wide(j["send_time"].get<std::string>());
+                en.end_time = en.start_time;
+            }
+            en.zone = current_zone_key();
+            cfg.entries.push_back(en);
+        }
         return true;
     } catch (...) { return false; }
 }
@@ -77,10 +116,21 @@ bool load_config(AppConfig& cfg) {
 bool save_config(const AppConfig& cfg) {
     try {
         nlohmann::json j;
-        j["target"] = wide_to_utf8(cfg.target);
-        j["message"] = wide_to_utf8(cfg.message);
-        j["send_time"] = wide_to_utf8(cfg.send_time);
         j["catch_up"] = cfg.catch_up;
+        j["entries"] = nlohmann::json::array();
+        for (const auto& en : cfg.entries) {
+            nlohmann::json e;
+            e["id"] = en.id;
+            e["target"] = wide_to_utf8(en.target);
+            e["message"] = wide_to_utf8(en.message);
+            e["random_time"] = en.random_time;
+            e["start_time"] = wide_to_utf8(en.start_time);
+            e["end_time"] = wide_to_utf8(en.end_time);
+            e["zone"] = wide_to_utf8(en.zone);
+            e["last_send_date"] = wide_to_utf8(en.last_send_date);
+            e["planned_utc"] = en.planned_utc;
+            j["entries"].push_back(e);
+        }
         return write_file_utf8(config_path(), j.dump(2));
     } catch (...) { return false; }
 }
@@ -90,7 +140,6 @@ bool load_runtime(AppRuntime& st) {
     if (raw.empty()) return false;
     try {
         auto j = nlohmann::json::parse(raw);
-        if (j.contains("last_send_date") && j["last_send_date"].is_string()) st.last_send_date = utf8_to_wide(j["last_send_date"].get<std::string>());
         if (j.contains("logged_in") && j["logged_in"].is_boolean()) st.logged_in = j["logged_in"].get<bool>();
         if (j.contains("self_username") && j["self_username"].is_string()) st.self_username = utf8_to_wide(j["self_username"].get<std::string>());
         if (j.contains("self_name") && j["self_name"].is_string()) st.self_name = utf8_to_wide(j["self_name"].get<std::string>());
@@ -101,7 +150,6 @@ bool load_runtime(AppRuntime& st) {
 bool save_runtime(const AppRuntime& st) {
     try {
         nlohmann::json j;
-        j["last_send_date"] = wide_to_utf8(st.last_send_date);
         j["logged_in"] = st.logged_in;
         j["self_username"] = wide_to_utf8(st.self_username);
         j["self_name"] = wide_to_utf8(st.self_name);
@@ -135,12 +183,21 @@ std::wstring now_local_hhmm() {
     return buf;
 }
 
-bool should_send_now(const AppConfig& cfg, const AppRuntime& rt, int now_hh, int now_mm) {
-    int hh, mm;
-    if (!parse_time_hhmm(cfg.send_time, hh, mm)) return false;
-    if (rt.last_send_date == today_local_date()) return false;
-    int now = now_hh * 60 + now_mm;
-    return now >= hh * 60 + mm;
+std::string make_entry_id() {
+    uint64_t r = 0;
+    random_bytes((uint8_t*)&r, 8);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%016llx", (unsigned long long)r);
+    return buf;
+}
+
+int random_minute_inclusive(int start_minute, int end_minute) {
+    if (end_minute < start_minute) { int t = start_minute; start_minute = end_minute; end_minute = t; }
+    int span = end_minute - start_minute + 1;
+    if (span <= 1) return start_minute;
+    uint32_t r = 0;
+    random_bytes((uint8_t*)&r, 4);
+    return start_minute + (int)(r % (uint32_t)span);
 }
 
 } // namespace tgc

@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -41,7 +42,7 @@ public:
 
     void cmdSave(const AppConfig& cfg);
     void cmdLogin();
-    void cmdSendNow();
+    void cmdSendNow(const std::wstring& target, const std::wstring& message);
     void cmdPassword(const std::wstring& pwd);
     void cmdAppendLog(const std::wstring& line);
 
@@ -60,6 +61,8 @@ private:
     bool finishPassword(const std::wstring& pwd, std::string& err);
     void fetchSelf();
     std::wstring sendToTarget(const std::wstring& target, const std::wstring& message, std::string& err);
+    void normalizeEntriesLocked();
+    bool ensureEntryPlannedLocked(Entry& en, int64_t now_utc);
     void updateNextSendLocked();
 
     HWND hwnd_ = nullptr;
@@ -85,7 +88,9 @@ private:
     bool autoReconnect_ = false;
     bool authLoaded_ = false;
     ULONGLONG lastScheduleAttemptTick_ = 0;
-    int scheduleFailCount_ = 0;
+    std::map<std::string, int> failCount_;
+    std::map<std::string, ULONGLONG> nextAttemptTick_;
+    std::map<std::string, std::wstring> lastFailMessage_;
 };
 
 } // namespace tgc
