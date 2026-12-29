@@ -116,7 +116,7 @@ jobs:
       - name: Combine checksums
         run: |
           cd out
-          sort -k2 SHA256SUMS.txt sha256sums-linux.txt | awk '{print $1"  "$2}' > combined.txt
+          cat SHA256SUMS.txt sha256sums-linux.txt | tr -d '\r' | sort -k2 | awk '{print $1"  "$2}' > combined.txt
           mv combined.txt SHA256SUMS.txt
           rm -f sha256sums-linux.txt
           ls -l

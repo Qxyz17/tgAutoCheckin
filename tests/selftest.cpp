@@ -2,6 +2,7 @@
 #include "../src/mtproto.hpp"
 #include "../src/telegram.hpp"
 #include <cstdio>
+#include <cstdlib>
 #include <cwchar>
 #include <iostream>
 #include <string>
@@ -136,15 +137,27 @@ static int net_test() {
 }
 
 static int session_test() {
-    wchar_t buf[4096];
     std::string hex;
+#ifdef _WIN32
+    wchar_t buf[4096];
     if (GetEnvironmentVariableW(L"TGC_AUTH_HEX", buf, 4096) > 0) hex = wide_to_utf8(buf);
+#else
+    const char* envHex = getenv("TGC_AUTH_HEX");
+    if (envHex) hex = envHex;
+#endif
     if (hex.empty()) { std::printf("no TGC_AUTH_HEX\n"); return 2; }
     AuthState st;
     st.auth_key = from_hex(hex);
+#ifdef _WIN32
     st.dc_id = GetEnvironmentVariableW(L"TGC_DC", buf, 4096) > 0 ? _wtoi(buf) : 5;
     if (GetEnvironmentVariableW(L"TGC_HOST", buf, 4096) > 0) st.host = wide_to_utf8(buf);
-    else st.host = "91.108.56.149";
+#else
+    const char* envDc = getenv("TGC_DC");
+    st.dc_id = envDc ? atoi(envDc) : 5;
+    const char* envHost = getenv("TGC_HOST");
+    if (envHost) st.host = envHost;
+#endif
+    if (st.host.empty()) st.host = "91.108.56.149";
     st.port = 443;
     MtProto m;
     m.setAuth(st);
