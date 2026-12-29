@@ -1,5 +1,10 @@
 #pragma once
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#endif
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -7,6 +12,15 @@
 namespace tgc {
 
 struct Entry;
+
+#ifdef _WIN32
+using LocalTime = SYSTEMTIME;
+#else
+struct LocalTime {
+    int year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
+};
+#endif
+static_assert(sizeof(LocalTime) > 0, "LocalTime");
 
 struct ZoneOption {
     std::wstring key;
@@ -21,11 +35,18 @@ std::wstring current_zone_key();
 std::vector<ZoneOption> available_zones();
 std::wstring zone_short_label(const std::wstring& key);
 
-bool utc_to_zone(const std::wstring& zone, int64_t utc, SYSTEMTIME& local);
-bool zone_to_utc(const std::wstring& zone, const SYSTEMTIME& local, int64_t& utc);
+bool utc_to_zone(const std::wstring& zone, int64_t utc, LocalTime& local);
+bool zone_to_utc(const std::wstring& zone, const LocalTime& local, int64_t& utc);
 
-std::wstring zone_date_string(const SYSTEMTIME& local);
-bool parse_date_string(const std::wstring& date, SYSTEMTIME& out);
+int local_year(const LocalTime& t);
+int local_month(const LocalTime& t);
+int local_day(const LocalTime& t);
+int local_hour(const LocalTime& t);
+int local_minute(const LocalTime& t);
+int local_second(const LocalTime& t);
+
+std::wstring zone_date_string(const LocalTime& local);
+bool parse_date_string(const std::wstring& date, LocalTime& out);
 std::wstring shift_date_string(const std::wstring& date, int days);
 std::wstring today_for_zone(const std::wstring& zone);
 

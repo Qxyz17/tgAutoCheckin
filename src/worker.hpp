@@ -2,8 +2,8 @@
 #include "config.hpp"
 #include "mtproto.hpp"
 #include "telegram.hpp"
-#include <windows.h>
 #include <atomic>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -32,7 +32,7 @@ struct UiSnapshot {
 
 class Worker {
 public:
-    explicit Worker(HWND notifyWnd);
+    explicit Worker(void* notifyWnd = nullptr);
     ~Worker();
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
@@ -45,6 +45,8 @@ public:
     void cmdSendNow(const std::wstring& target, const std::wstring& message);
     void cmdPassword(const std::wstring& pwd);
     void cmdAppendLog(const std::wstring& line);
+
+    void setNotifyCallback(std::function<void()> cb);
 
     UiSnapshot snapshot();
     AppConfig configSnapshot();
@@ -65,7 +67,8 @@ private:
     bool ensureEntryPlannedLocked(Entry& en, int64_t now_utc);
     void updateNextSendLocked();
 
-    HWND hwnd_ = nullptr;
+    void* hwnd_ = nullptr;
+    std::function<void()> notifyCb_;
     std::thread thread_;
     std::mutex mtx_;
     std::condition_variable cv_;
@@ -80,17 +83,17 @@ private:
     bool autoLoginTried_ = false;
     bool autoLoginOk_ = false;
     int loginAttempts_ = 0;
-    ULONGLONG lastFailTick_ = 0;
-    ULONGLONG lastQrTick_ = 0;
-    ULONGLONG lastPingTick_ = 0;
+    uint64_t lastFailTick_ = 0;
+    uint64_t lastQrTick_ = 0;
+    uint64_t lastPingTick_ = 0;
     Bytes pendingToken_;
     int migrateCount_ = 0;
     bool autoReconnect_ = false;
     bool authLoaded_ = false;
     bool pythonImportTried_ = false;
-    ULONGLONG lastScheduleAttemptTick_ = 0;
+    uint64_t lastScheduleAttemptTick_ = 0;
     std::map<std::string, int> failCount_;
-    std::map<std::string, ULONGLONG> nextAttemptTick_;
+    std::map<std::string, uint64_t> nextAttemptTick_;
     std::map<std::string, std::wstring> lastFailMessage_;
 };
 

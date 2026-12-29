@@ -1,11 +1,26 @@
 #include "mtproto.hpp"
 #include "rsa_keys.hpp"
 #include "tl.hpp"
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <poll.h>
+#endif
 #include <chrono>
+#include <ctime>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 
 extern "C" {
@@ -14,6 +29,9 @@ extern "C" {
 
 namespace tgc {
 
+#ifdef _WIN32
+using sock_t = SOCKET;
+static const uintptr_t kInvalid = ~(uintptr_t)0;
 static bool winsock_ready() {
     static bool ready = false;
     if (!ready) {
@@ -23,8 +41,15 @@ static bool winsock_ready() {
     }
     return true;
 }
-static SOCKET asSock(uintptr_t v) { return (SOCKET)v; }
+static sock_t asSock(uintptr_t v) { return (sock_t)v; }
+static void closeSock(sock_t s) { if (s != INVALID_SOCKET) closesocket(s); }
+#else
+using sock_t = int;
 static const uintptr_t kInvalid = ~(uintptr_t)0;
+static bool winsock_ready() { return true; }
+static sock_t asSock(uintptr_t v) { return (sock_t)v; }
+static void closeSock(sock_t s) { if (s >= 0) ::close(s); }
+#endif
 
 // ---- 大整数辅助 ----
 static uint64_t mul_mod(uint64_t a, uint64_t b, uint64_t m) {
@@ -150,7 +175,8 @@ void MtProto::transportConnect() {
     addrinfo* res = nullptr;
     std::string port = std::to_string(auth_.port);
     if (getaddrinfo(auth_.host.c_str(), port.c_str(), &hints, &res) != 0 || !res) throw TransportError("resolve host failed");
-    SOCKET s = INVALID_SOCKET;
+    sock_t s = (sock_t)-1;
+#ifdef _WIN32
     for (addrinfo* ai = res; ai; ai = ai->ai_next) {
         s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == INVALID_SOCKET) continue;
@@ -172,18 +198,45 @@ void MtProto::transportConnect() {
         closesocket(s);
         s = INVALID_SOCKET;
     }
-    freeaddrinfo(res);
-    if (s == INVALID_SOCKET) throw TransportError("connect failed");
+    if (s == INVALID_SOCKET) { freeaddrinfo(res); throw TransportError("connect failed"); }
     DWORD to = 30000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
+#else
+    for (addrinfo* ai = res; ai; ai = ai->ai_next) {
+        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (s < 0) continue;
+        int flags = fcntl(s, F_GETFL, 0);
+        fcntl(s, F_SETFL, flags | O_NONBLOCK);
+        int rc = ::connect(s, ai->ai_addr, ai->ai_addrlen);
+        if (rc != 0 && errno == EINPROGRESS) {
+            struct pollfd pfd{};
+            pfd.fd = s;
+            pfd.events = POLLOUT;
+            int pr = ::poll(&pfd, 1, 15000);
+            int soerr = 0;
+            socklen_t slen = sizeof(soerr);
+            if (pr > 0 && getsockopt(s, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) rc = 0;
+        }
+        if (rc == 0) { fcntl(s, F_SETFL, flags); break; }
+        ::close(s);
+        s = -1;
+    }
+    if (s < 0) { freeaddrinfo(res); throw TransportError("connect failed"); }
+    struct timeval to{};
+    to.tv_sec = 30;
+    to.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &to, sizeof(to));
+#endif
+    freeaddrinfo(res);
     int nodelay = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
     sock_ = (uintptr_t)s;
     send_seq_ = 0;
 }
 
-static bool recv_all(SOCKET s, uint8_t* p, size_t n) {
+static bool recv_all(sock_t s, uint8_t* p, size_t n) {
     size_t off = 0;
     while (off < n) {
         int r = recv(s, (char*)p + off, (int)(n - off), 0);
@@ -200,17 +253,21 @@ void MtProto::sendFrame(const Bytes& payload) {
     frame.insert(frame.end(), payload.begin(), payload.end());
     uint32_t c = (uint32_t)crc32_ieee(frame.data(), frame.size());
     put32(frame, c);
-    SOCKET s = asSock(sock_);
+    sock_t s = asSock(sock_);
     size_t off = 0;
     while (off < frame.size()) {
+#ifdef MSG_NOSIGNAL
+        int r = ::send(s, (const char*)frame.data() + off, (int)(frame.size() - off), MSG_NOSIGNAL);
+#else
         int r = send(s, (const char*)frame.data() + off, (int)(frame.size() - off), 0);
+#endif
         if (r <= 0) throw TransportError("socket send failed");
         off += (size_t)r;
     }
 }
 
 Bytes MtProto::recvFrame() {
-    SOCKET s = asSock(sock_);
+    sock_t s = asSock(sock_);
     uint8_t hdr[8];
     if (!recv_all(s, hdr, 8)) throw TransportError("socket recv failed");
     uint32_t len = rd32(hdr);
@@ -401,7 +458,7 @@ void MtProto::connect() {
 
 void MtProto::close() {
     if (sock_ != kInvalid) {
-        closesocket(asSock(sock_));
+        closeSock(asSock(sock_));
         sock_ = kInvalid;
     }
     initialized_ = false;

@@ -3,13 +3,23 @@
 #include "util.hpp"
 #include "mtproto.hpp"
 #include <nlohmann/json.hpp>
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
 #include <knownfolders.h>
+#else
+#include <sys/stat.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#endif
+#include <ctime>
 #include <algorithm>
 
 namespace tgc {
 
+#ifdef _WIN32
 std::wstring data_dir() {
     std::wstring dir;
     PWSTR local = nullptr;
@@ -31,11 +41,33 @@ std::wstring data_dir() {
 std::wstring config_path() { return data_dir() + L"\\config.json"; }
 std::wstring session_path() { return data_dir() + L"\\session.json"; }
 std::wstring state_path() { return data_dir() + L"\\state.json"; }
+#else
+static std::wstring home_dir() {
+    const char* xdg = getenv("XDG_CONFIG_HOME");
+    std::string base;
+    if (xdg && xdg[0]) base = xdg;
+    else {
+        const char* home = getenv("HOME");
+        base = home ? std::string(home) + "/.config" : ".";
+    }
+    return utf8_to_wide(base);
+}
+std::wstring data_dir() {
+    std::wstring dir = home_dir() + L"/tgAutoCheckin";
+    mkdir(wide_to_utf8(dir).c_str(), 0700);
+    return dir;
+}
+static std::wstring join_path(const std::wstring& dir, const wchar_t* name) { return dir + L"/" + name; }
+std::wstring config_path() { return join_path(data_dir(), L"config.json"); }
+std::wstring session_path() { return join_path(data_dir(), L"session.json"); }
+std::wstring state_path() { return join_path(data_dir(), L"state.json"); }
+#endif
 
 bool load_session(AuthState& st);
 bool save_session(const AuthState& st);
 void clear_session();
 
+#ifdef _WIN32
 static std::string read_file_utf8(const std::wstring& path) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return std::string();
@@ -58,10 +90,36 @@ static bool write_file_utf8(const std::wstring& path, const std::string& s) {
     CloseHandle(h);
     return ok && wrote == s.size();
 }
+#else
+static std::string read_file_utf8(const std::wstring& path) {
+    FILE* f = fopen(wide_to_utf8(path).c_str(), "rb");
+    if (!f) return std::string();
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return std::string(); }
+    long sz = ftell(f);
+    if (sz < 0 || sz > 4 * 1024 * 1024) { fclose(f); return std::string(); }
+    rewind(f);
+    std::string s((size_t)sz, '\0');
+    size_t got = sz > 0 ? fread(&s[0], 1, (size_t)sz, f) : 0;
+    fclose(f);
+    s.resize(got);
+    return s;
+}
+
+static bool write_file_utf8(const std::wstring& path, const std::string& s, bool private_file = false) {
+    std::string p = wide_to_utf8(path);
+    FILE* f = fopen(p.c_str(), "wb");
+    if (!f) return false;
+    bool ok = s.empty() || fwrite(s.data(), 1, s.size(), f) == s.size();
+    ok = fflush(f) == 0 && ok;
+    fclose(f);
+    if (private_file) chmod(p.c_str(), 0600);
+    return ok;
+}
+#endif
 
 static std::wstring normalize_zone(const std::wstring& z) {
     for (const auto& o : available_zones()) {
-        if (_wcsicmp(o.key.c_str(), z.c_str()) == 0) return o.key;
+        if (wide_iequals(o.key, z)) return o.key;
     }
     return L"Asia/Shanghai";
 }
@@ -160,7 +218,11 @@ bool save_runtime(const AppRuntime& st) {
 bool parse_time_hhmm(const std::wstring& s, int& hh, int& mm) {
     int h = 0, m = 0;
     int consumed = 0;
+#ifdef _WIN32
     if (swscanf_s(s.c_str(), L"%d:%d%n", &h, &m, &consumed) < 2) return false;
+#else
+    if (std::swscanf(s.c_str(), L"%d:%d%n", &h, &m, &consumed) < 2) return false;
+#endif
     if (s.find_first_not_of(L" 0123456789:", (size_t)consumed) != std::wstring::npos) return false;
     if (h < 0 || h > 23 || m < 0 || m > 59) return false;
     hh = h; mm = m;
@@ -168,19 +230,37 @@ bool parse_time_hhmm(const std::wstring& s, int& hh, int& mm) {
 }
 
 std::wstring today_local_date() {
+#ifdef _WIN32
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t buf[32];
     swprintf_s(buf, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
     return buf;
+#else
+    time_t t = time(nullptr);
+    struct tm lt{};
+    localtime_r(&t, &lt);
+    wchar_t buf[32];
+    std::swprintf(buf, 32, L"%04d-%02d-%02d", lt.tm_year + 1900, lt.tm_mon + 1, lt.tm_mday);
+    return buf;
+#endif
 }
 
 std::wstring now_local_hhmm() {
+#ifdef _WIN32
     SYSTEMTIME st;
     GetLocalTime(&st);
     wchar_t buf[16];
     swprintf_s(buf, L"%02d:%02d", st.wHour, st.wMinute);
     return buf;
+#else
+    time_t t = time(nullptr);
+    struct tm lt{};
+    localtime_r(&t, &lt);
+    wchar_t buf[16];
+    std::swprintf(buf, 16, L"%02d:%02d", lt.tm_hour, lt.tm_min);
+    return buf;
+#endif
 }
 
 std::string make_entry_id() {
@@ -202,12 +282,14 @@ int random_minute_inclusive(int start_minute, int end_minute) {
 
 } // namespace tgc
 
+
 // 会话持久化
 namespace tgc {
 static std::string serialize_key(const Bytes& k) { return to_hex(k); }
 
 bool load_session(AuthState& st) {
     std::string raw;
+#ifdef _WIN32
     {
         HANDLE h = CreateFileW(session_path().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
@@ -219,6 +301,9 @@ bool load_session(AuthState& st) {
         CloseHandle(h);
         raw.resize(got);
     }
+#else
+    raw = read_file_utf8(session_path());
+#endif
     if (raw.empty()) return false;
     try {
         auto j = nlohmann::json::parse(raw);
@@ -252,6 +337,7 @@ bool save_session(const AuthState& st) {
         j["dc_options"] = nlohmann::json::array();
         for (const auto& d : st.dc_options) j["dc_options"].push_back({ {"id", d.id}, {"ip", d.ip}, {"port", d.port} });
         std::string s = j.dump(2);
+#ifdef _WIN32
         std::wstring path = session_path();
         HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
@@ -259,14 +345,22 @@ bool save_session(const AuthState& st) {
         BOOL ok = WriteFile(h, s.data(), (DWORD)s.size(), &wrote, nullptr);
         CloseHandle(h);
         return ok && wrote == s.size();
+#else
+        return write_file_utf8(session_path(), s, true);
+#endif
     } catch (...) { return false; }
 }
 
 void clear_session() {
+#ifdef _WIN32
     DeleteFileW(session_path().c_str());
+#else
+    std::remove(wide_to_utf8(session_path()).c_str());
+#endif
 }
 
 bool import_python_session(AuthState& st) {
+#ifdef _WIN32
     // 旧版 Python TUI 的 Telethon SQLite 会话，只读打开不干扰原程序
     wchar_t base[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
@@ -333,6 +427,10 @@ bool import_python_session(AuthState& st) {
     }
     FreeLibrary(mod);
     return ok;
+#else
+    (void)st;
+    return false;
+#endif
 }
 
 } // namespace tgc

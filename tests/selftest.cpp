@@ -2,6 +2,7 @@
 #include "../src/mtproto.hpp"
 #include "../src/telegram.hpp"
 #include <cstdio>
+#include <cwchar>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -14,15 +15,14 @@ static Bytes as_bytes(const std::string& s) { return Bytes(s.begin(), s.end()); 
 
 #include "../src/config.hpp"
 #include "../src/scheduler.hpp"
-#include <windows.h>
+#include <cstdio>
 
 static int64_t utc_of(int y, int mo, int d, int h, int mi) {
-    SYSTEMTIME st{};
-    st.wYear = y; st.wMonth = mo; st.wDay = d; st.wHour = h; st.wMinute = mi;
-    FILETIME ft{};
-    SystemTimeToFileTime(&st, &ft);
-    ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
-    return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000000ULL);
+    wchar_t date[32];
+    std::swprintf(date, 32, L"%04d-%02d-%02d", y, mo, d);
+    int64_t u = 0;
+    plan_utc_for_minute(L"UTC", date, h * 60 + mi, u);
+    return u;
 }
 
 static int scheduler_tests() {
@@ -32,15 +32,15 @@ static int scheduler_tests() {
     CHECK(zone_short_label(L"America/New_York").find(L"UTC-05:00") != std::wstring::npos, "new york label offset");
     int64_t u = 0;
     CHECK(plan_utc_for_minute(L"Asia/Shanghai", L"2026-12-28", 9 * 60, u) && u == utc_of(2026, 12, 28, 1, 0), "shanghai 09:00 is 01:00 UTC");
-    SYSTEMTIME local{};
-    CHECK(utc_to_zone(L"Asia/Shanghai", u, local) && local.wHour == 9 && local.wMinute == 0 && local.wDay == 28, "shanghai roundtrip");
+    LocalTime local{};
+    CHECK(utc_to_zone(L"Asia/Shanghai", u, local) && local_hour(local) == 9 && local_minute(local) == 0 && local_day(local) == 28, "shanghai roundtrip");
     CHECK(plan_utc_for_minute(L"America/New_York", L"2026-07-01", 9 * 60, u) && u == utc_of(2026, 7, 1, 13, 0), "new york summer EDT 09:00 is 13:00 UTC");
     CHECK(plan_utc_for_minute(L"America/New_York", L"2026-01-15", 9 * 60, u) && u == utc_of(2026, 1, 15, 14, 0), "new york winter EST 09:00 is 14:00 UTC");
     CHECK(plan_utc_for_minute(L"Europe/London", L"2026-07-01", 9 * 60, u) && u == utc_of(2026, 7, 1, 8, 0), "london BST 09:00 is 08:00 UTC");
     CHECK(plan_utc_for_minute(L"UTC", L"2026-12-28", 9 * 60, u) && u == utc_of(2026, 12, 28, 9, 0), "utc 09:00");
     // 2026-03-08 02:30 在纽约不存在（夏令时跳到 03:00）
     CHECK(plan_utc_for_minute(L"America/New_York", L"2026-03-08", 2 * 60 + 30, u), "dst gap still resolves");
-    CHECK(utc_to_zone(L"America/New_York", u, local) && local.wHour == 3 && local.wMinute == 0, "dst gap shifts to 03:00");
+    CHECK(utc_to_zone(L"America/New_York", u, local) && local_hour(local) == 3 && local_minute(local) == 0, "dst gap shifts to 03:00");
 
     int64_t now = utc_of(2026, 12, 28, 0, 0); // 上海 08:00
     int64_t p = plan_entry_utc(L"Asia/Shanghai", false, L"09:00", L"09:00", L"", 0, now);
@@ -51,8 +51,8 @@ static int scheduler_tests() {
     CHECK(p == utc_of(2026, 12, 29, 1, 0), "sent today plans tomorrow");
     for (int i = 0; i < 32; i++) {
         int64_t r = plan_entry_utc(L"Asia/Shanghai", true, L"09:00", L"09:30", L"", 0, now);
-        SYSTEMTIME rl{};
-        bool ok = utc_to_zone(L"Asia/Shanghai", r, rl) && rl.wYear == 2026 && rl.wMonth == 12 && rl.wDay == 28 && rl.wHour == 9 && rl.wMinute >= 0 && rl.wMinute <= 30;
+        LocalTime rl{};
+        bool ok = utc_to_zone(L"Asia/Shanghai", r, rl) && local_year(rl) == 2026 && local_month(rl) == 12 && local_day(rl) == 28 && local_hour(rl) == 9 && local_minute(rl) >= 0 && local_minute(rl) <= 30;
         if (!ok) { CHECK(false, "random within 09:00-09:30"); break; }
         if (i == 31) CHECK(true, "random within 09:00-09:30");
     }
@@ -70,8 +70,8 @@ static int scheduler_tests() {
     CHECK(!should_fire_entry(en, utc_of(2026, 12, 28, 3, 0)), "already sent today skipped");
     // 跨时区：现在上海 08:00 = 纽约前一天 19:00，纽约 09:00 应安排到当天纽约日期
     int64_t pny = plan_entry_utc(L"America/New_York", false, L"09:00", L"09:00", L"", 0, now);
-    SYSTEMTIME nl{};
-    CHECK(utc_to_zone(L"America/New_York", pny, nl) && nl.wDay == 27 && nl.wHour == 9 && nl.wMonth == 12, "zone-local date used for planning");
+    LocalTime nl{};
+    CHECK(utc_to_zone(L"America/New_York", pny, nl) && local_day(nl) == 27 && local_hour(nl) == 9 && local_month(nl) == 12, "zone-local date used for planning");
     return failures == 0 ? 0 : 1;
 }
 
@@ -109,9 +109,9 @@ static int net_test() {
         } catch (const RpcError& e) { std::printf("getstate rpc error %d %s\n", e.code, e.text.c_str()); }
         catch (const std::exception& e) { std::printf("getstate fail %s\n", e.what()); }
         try {
-            auto t0 = GetTickCount64();
+            auto t0 = monotonic_ms();
             Bytes pong = m.invoke(makePingDelay(12345, 300));
-            std::printf("ping ctor=0x%08x len=%zu took=%llums\n", pong.size() >= 4 ? rd32(pong.data()) : 0, pong.size(), (unsigned long long)(GetTickCount64() - t0));
+            std::printf("ping ctor=0x%08x len=%zu took=%llums\n", pong.size() >= 4 ? rd32(pong.data()) : 0, pong.size(), (unsigned long long)(monotonic_ms() - t0));
         } catch (const std::exception& e) { std::printf("ping fail: %s\n", e.what()); }
         try {
             Bytes res = m.invoke(makeExportLoginToken());

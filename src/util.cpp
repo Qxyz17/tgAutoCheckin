@@ -1,8 +1,19 @@
 #include "util.hpp"
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <sys/types.h>
+#include <sys/random.h>
+#include <cerrno>
+#endif
 #include <cstring>
+#include <cwctype>
+#include <ctime>
 #include <stdexcept>
+#ifndef _WIN32
+#include <time.h>
+#endif
 
 extern "C" {
 #include "zlib.h"
@@ -51,7 +62,36 @@ Bytes from_hex(const std::string& s) {
 }
 
 bool random_bytes(uint8_t* out, size_t n) {
+#ifdef _WIN32
     return BCryptGenRandom(nullptr, out, (ULONG)n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    size_t off = 0;
+    while (off < n) {
+        ssize_t r = getrandom(out + off, n - off, 0);
+        if (r < 0) { if (errno == EINTR) continue; return false; }
+        off += (size_t)r;
+    }
+    return true;
+#endif
+}
+
+uint64_t monotonic_ms() {
+#ifdef _WIN32
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+#endif
+}
+
+std::wstring wide_printf(const char* fmt, ...) {
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    return utf8_to_wide(buf);
 }
 
 std::string base64url_nopad(const Bytes& b) {
@@ -118,6 +158,7 @@ Bytes base64_decode(const std::string& s) {
     return out;
 }
 
+#ifdef _WIN32
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return std::wstring();
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -132,6 +173,61 @@ std::string wide_to_utf8(const std::wstring& s) {
     std::string out((size_t)n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n, nullptr, nullptr);
     return out;
+}
+#else
+// Linux 下 std::wstring 为 32 位码点，逐码点转换即可
+std::wstring utf8_to_wide(const std::string& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        uint8_t c = (uint8_t)s[i];
+        uint32_t cp = 0xFFFD;
+        size_t len = 1;
+        if (c < 0x80) { cp = c; }
+        else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) { cp = ((c & 0x1F) << 6) | (s[i + 1] & 0x3F); len = 2; }
+        else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) { cp = ((c & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F); len = 3; }
+        else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) { cp = ((c & 0x07) << 18) | ((s[i + 1] & 0x3F) << 12) | ((s[i + 2] & 0x3F) << 6) | (s[i + 3] & 0x3F); len = 4; }
+        out.push_back((wchar_t)cp);
+        i += len;
+    }
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (wchar_t wc : s) {
+        uint32_t cp = (uint32_t)wc;
+        if (cp < 0x80) out.push_back((char)cp);
+        else if (cp < 0x800) {
+            out.push_back((char)(0xC0 | (cp >> 6)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back((char)(0xE0 | (cp >> 12)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back((char)(0xF0 | (cp >> 18)));
+            out.push_back((char)(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back((char)(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back((char)(0x80 | (cp & 0x3F)));
+        }
+    }
+    return out;
+}
+#endif
+
+bool wide_iequals(const std::wstring& a, const std::wstring& b) {
+#ifdef _WIN32
+    return _wcsicmp(a.c_str(), b.c_str()) == 0;
+#else
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); i++) {
+        if (towlower((wint_t)a[i]) != towlower((wint_t)b[i])) return false;
+    }
+    return true;
+#endif
 }
 
 } // namespace tgc

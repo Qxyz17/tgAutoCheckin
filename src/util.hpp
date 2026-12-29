@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
+#include <cstdarg>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,7 @@ std::string to_hex(const uint8_t* p, size_t n);
 std::string to_hex(const Bytes& b);
 Bytes from_hex(const std::string& s);
 bool random_bytes(uint8_t* out, size_t n);
+uint64_t monotonic_ms();
 std::string base64url_nopad(const Bytes& b);
 std::string base64_encode(const Bytes& b);
 Bytes base64_decode(const std::string& s);
@@ -47,5 +49,7 @@ uint64_t crc32_ieee(const uint8_t* data, size_t len);
 
 std::wstring utf8_to_wide(const std::string& s);
 std::string wide_to_utf8(const std::wstring& s);
+bool wide_iequals(const std::wstring& a, const std::wstring& b);
+std::wstring wide_printf(const char* fmt, ...);
 
 } // namespace tgc

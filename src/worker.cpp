@@ -1,7 +1,11 @@
 #include "worker.hpp"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "scheduler.hpp"
 #include "util.hpp"
 #include <cstdio>
+#include <cwchar>
 #include <ctime>
 
 namespace tgc {
@@ -9,14 +13,19 @@ namespace tgc {
 static const size_t kMaxLogLines = 300;
 
 static std::wstring now_hms_local() {
-    SYSTEMTIME st;
-    GetLocalTime(&st);
+    time_t t = time(nullptr);
+    struct tm lt{};
+#ifdef _WIN32
+    localtime_s(&lt, &t);
+#else
+    localtime_r(&t, &lt);
+#endif
     wchar_t buf[16];
-    swprintf_s(buf, L"%02d:%02d:%02d", st.wHour, st.wMinute, st.wSecond);
+    std::swprintf(buf, 16, L"%02d:%02d:%02d", lt.tm_hour, lt.tm_min, lt.tm_sec);
     return buf;
 }
 
-Worker::Worker(HWND notifyWnd) : hwnd_(notifyWnd) {
+Worker::Worker(void* notifyWnd) : hwnd_(notifyWnd) {
     load_config(cfg_);
     if (cfg_.entries.empty()) {
         Entry en;
@@ -64,7 +73,14 @@ UiSnapshot Worker::snapshot() {
 }
 
 void Worker::notify() {
-    if (hwnd_) PostMessageW(hwnd_, WM_APP + 1, 0, 0);
+    if (notifyCb_) { notifyCb_(); return; }
+#ifdef _WIN32
+    if (hwnd_) PostMessageW((HWND)hwnd_, WM_APP + 1, 0, 0);
+#endif
+}
+
+void Worker::setNotifyCallback(std::function<void()> cb) {
+    notifyCb_ = std::move(cb);
 }
 
 void Worker::log(const std::wstring& line) {
@@ -179,10 +195,10 @@ void Worker::updateNextSendLocked() {
         if (en.planned_utc != 0 && (best == 0 || en.planned_utc < best)) { best = en.planned_utc; next = en.target; }
     }
     if (best == 0) { snap_.nextSend.clear(); return; }
-    SYSTEMTIME local{};
+    LocalTime local{};
     if (!utc_to_zone(current_zone_key(), best, local)) { snap_.nextSend.clear(); return; }
     wchar_t buf[128];
-    swprintf_s(buf, L"%04d-%02d-%02d %02d:%02d%s", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute,
+    std::swprintf(buf, 128, L"%04d-%02d-%02d %02d:%02d%s", local_year(local), local_month(local), local_day(local), local_hour(local), local_minute(local),
         next.empty() ? L"" : (L"  " + next).c_str());
     snap_.nextSend = buf;
 }
@@ -303,7 +319,7 @@ void Worker::doConnectLogin() {
                 snap_.qrExpires = exp;
                 snap_.status = L"等待扫码";
                 pendingToken_ = tok;
-                lastQrTick_ = GetTickCount64();
+                lastQrTick_ = monotonic_ms();
                 log(L"二维码已生成");
                 break;
             }
@@ -440,7 +456,7 @@ bool Worker::finishPassword(const std::wstring& pwd, std::string& err) {
 
 void Worker::tick() {
     if (stop_.load()) return;
-    ULONGLONG nowTick = GetTickCount64();
+    uint64_t nowTick = monotonic_ms();
     // 启动后自动连接并检查会话
     if (!autoLoginTried_) {
         autoLoginTried_ = true;
@@ -644,7 +660,7 @@ void Worker::tick() {
                 ensureEntryPlannedLocked(en, nowUtc);
                 continue;
             }
-            ULONGLONG cooldown = 30000ULL;
+            uint64_t cooldown = 30000ULL;
             auto fi = failCount_.find(en.id);
             int fails = fi == failCount_.end() ? 0 : fi->second;
             if (fails > 0) {
