@@ -505,7 +505,7 @@ static void onNewAccount(GtkButton*, gpointer) {
     std::string label;
     if (!promptText(a, "新建账号", "账号名称（留空自动命名）：", label)) return;
     std::string id;
-    if (!a->manager->createAccount(wstr(label), id)) { showToast("创建账号失败"); return; }
+    if (!a->manager->createAccount(wstr(label.c_str()), id)) { showToast("创建账号失败"); return; }
     switchAccount(a, id);
     fillAccountCombo(a);
     showToast("已创建账号");
@@ -520,7 +520,7 @@ static void onRenameAccount(GtkButton*, gpointer) {
     }
     if (label.empty()) label = "账号";
     if (!promptText(a, "重命名账号", "账号名称：", label) || label.empty()) return;
-    if (!a->manager->renameAccount(a->accountId, wstr(label))) { showToast("重命名失败"); return; }
+    if (!a->manager->renameAccount(a->accountId, wstr(label.c_str()))) { showToast("重命名失败"); return; }
     fillAccountCombo(a);
     showToast("已重命名");
 }
@@ -547,7 +547,7 @@ static void onTplCreate(GtkButton*, gpointer) {
     const Entry& en = a->entries[(size_t)a->selected];
     std::string name = wide(en.target + L" " + en.message);
     if (!promptText(a, "保存为模板", "模板名称：", name) || name.empty()) return;
-    MessageTemplate t = template_from_entry(wstr(name), en);
+    MessageTemplate t = template_from_entry(wstr(name.c_str()), en);
     std::string id = a->manager->createTemplate(t);
     if (id.empty()) { showToast("模板保存失败"); return; }
     fillTemplateCombo(a);
