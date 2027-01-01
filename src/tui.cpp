@@ -467,9 +467,9 @@ static void runLineMode(AccountManager& mgr, int accountIdx) {
             if (mgr.createAccount(utf8_to_wide(arg), id)) {
                 auto next = mgr.accounts();
                 accountIdx = account_position(next, id);
-                std::cout << "已创建账号：" << wide_to_utf8(next[(size_t)accountIdx].label) << "\n";
+                std::cout << "已添加账号：" << wide_to_utf8(next[(size_t)accountIdx].label) << "\n";
             } else {
-                std::cout << "创建账号失败\n";
+                std::cout << "添加账号失败\n";
             }
             continue;
         }
@@ -688,9 +688,9 @@ int main(int argc, char** argv) {
                 if (mgr->createAccount(utf8_to_wide(label), id)) {
                     accountIdx = account_position(mgr->accounts(), id);
                     selected = 0;
-                    if (Worker* nw = mgr->worker(id)) nw->cmdAppendLog(L"账号已创建");
+                    if (Worker* nw = mgr->worker(id)) nw->cmdAppendLog(L"账号已添加");
                 } else {
-                    if (Worker* w = currentWorker()) w->cmdAppendLog(L"创建账号失败");
+                    if (Worker* w = currentWorker()) w->cmdAppendLog(L"添加账号失败");
                 }
                 draw();
             } else if (c == 'm' || c == 'M') {

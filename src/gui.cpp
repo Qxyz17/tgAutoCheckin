@@ -275,7 +275,7 @@ void App::createWindow() {
     accountCombo_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST,
         104, 50, 230, 220, hwnd_, (HMENU)(INT_PTR)IDC_ACCOUNT_COMBO, inst_, nullptr);
     SendMessageW(accountCombo_, WM_SETFONT, (WPARAM)font_, TRUE);
-    newAccountBtn_ = makeButton(L"新建账号", IDC_ACCOUNT_NEW, 344, 50, 100, 28);
+    newAccountBtn_ = makeButton(L"添加账号", IDC_ACCOUNT_NEW, 344, 50, 100, 28);
     renameAccountBtn_ = makeButton(L"重命名", IDC_ACCOUNT_RENAME, 452, 50, 80, 28);
     deleteAccountBtn_ = makeButton(L"删除账号", IDC_ACCOUNT_DELETE, 540, 50, 100, 28);
 
@@ -546,15 +546,15 @@ void App::onAccountChanged() {
 void App::onNewAccount() {
     if (!manager_) return;
     std::wstring label;
-    if (!promptText(hwnd_, L"新建账号", L"账号名称（留空自动命名）：", label)) return;
+    if (!promptText(hwnd_, L"添加账号", L"账号名称（留空自动命名）：", label)) return;
     std::string id;
     if (!manager_->createAccount(label, id)) {
-        MessageBoxW(hwnd_, L"创建账号失败", L"tgAutoCheckin", MB_ICONWARNING);
+        MessageBoxW(hwnd_, L"添加账号失败", L"tgAutoCheckin", MB_ICONWARNING);
         return;
     }
     switchAccount(id);
     fillAccountCombo();
-    if (worker_) worker_->cmdAppendLog(L"账号已创建");
+    if (worker_) worker_->cmdAppendLog(L"账号已添加");
 }
 
 void App::onRenameAccount() {

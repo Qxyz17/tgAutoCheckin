@@ -503,12 +503,12 @@ static void onNewAccount(GtkButton*, gpointer) {
     GtkApp* a = g_app;
     if (!a || !a->manager) return;
     std::string label;
-    if (!promptText(a, "新建账号", "账号名称（留空自动命名）：", label)) return;
+    if (!promptText(a, "添加账号", "账号名称（留空自动命名）：", label)) return;
     std::string id;
-    if (!a->manager->createAccount(wstr(label.c_str()), id)) { showToast("创建账号失败"); return; }
+    if (!a->manager->createAccount(wstr(label.c_str()), id)) { showToast("添加账号失败"); return; }
     switchAccount(a, id);
     fillAccountCombo(a);
-    showToast("已创建账号");
+    showToast("已添加账号");
 }
 
 static void onRenameAccount(GtkButton*, gpointer) {
@@ -650,7 +650,7 @@ int main(int argc, char** argv) {
     gtk_widget_set_hexpand(a->accountCombo, TRUE);
     g_signal_connect(a->accountCombo, "changed", G_CALLBACK(onAccountChanged), nullptr);
     gtk_box_pack_start(GTK_BOX(accountBar), a->accountCombo, TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(accountBar), makeButton("新建账号", G_CALLBACK(onNewAccount)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(accountBar), makeButton("添加账号", G_CALLBACK(onNewAccount)), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(accountBar), makeButton("重命名", G_CALLBACK(onRenameAccount)), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(accountBar), makeButton("删除账号", G_CALLBACK(onDeleteAccount)), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), accountBar, FALSE, FALSE, 0);
