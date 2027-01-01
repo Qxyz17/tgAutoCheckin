@@ -572,7 +572,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { printHelp(); return 0; }
-        if (a == "--version" || a == "-V") { std::cout << "tgAutoCheckin 1.2.0 TUI\n"; return 0; }
+        if (a == "--version" || a == "-V") { std::cout << "tgAutoCheckin 1.2.1 TUI\n"; return 0; }
         if (a == "--offline") { offline = true; continue; }
         std::cerr << "unknown option: " << a << "\n";
         printHelp();
