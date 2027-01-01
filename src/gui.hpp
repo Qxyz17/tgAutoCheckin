@@ -1,7 +1,7 @@
 #pragma once
 #include "config.hpp"
+#include "profile.hpp"
 #include "scheduler.hpp"
-#include "worker.hpp"
 #include <windows.h>
 #include <shellapi.h>
 #include <string>
@@ -39,6 +39,16 @@ private:
     void onListSelChange();
     void onAddEntry();
     void onDeleteEntry();
+    void fillAccountCombo();
+    void fillTemplateCombo();
+    void switchAccount(const std::string& id);
+    void onAccountChanged();
+    void onNewAccount();
+    void onRenameAccount();
+    void onDeleteAccount();
+    void onTemplateCreate();
+    void onTemplateApply();
+    void onTemplateDelete();
 
     HINSTANCE inst_;
     HWND hwnd_ = nullptr;
@@ -57,6 +67,14 @@ private:
     HWND radioFixed_ = nullptr;
     HWND radioRandom_ = nullptr;
     HWND zoneCombo_ = nullptr;
+    HWND accountCombo_ = nullptr;
+    HWND newAccountBtn_ = nullptr;
+    HWND renameAccountBtn_ = nullptr;
+    HWND deleteAccountBtn_ = nullptr;
+    HWND templateCombo_ = nullptr;
+    HWND tplCreateBtn_ = nullptr;
+    HWND tplApplyBtn_ = nullptr;
+    HWND tplDeleteBtn_ = nullptr;
     HWND saveBtn_ = nullptr;
     HWND loginBtn_ = nullptr;
     HWND sendBtn_ = nullptr;
@@ -72,7 +90,12 @@ private:
     NOTIFYICONDATAW nid_{};
     UINT taskbarMsg_ = 0;
     UINT_PTR timer_ = 0;
-    std::unique_ptr<Worker> worker_;
+    std::unique_ptr<AccountManager> manager_;
+    Worker* worker_ = nullptr;
+    std::string accountId_;
+    std::vector<AccountInfo> accounts_;
+    std::vector<MessageTemplate> templates_;
+    bool loadingAccounts_ = false;
     bool exiting_ = false;
     size_t lastLogCount_ = 0;
     std::wstring lastLogText_;

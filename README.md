@@ -15,6 +15,8 @@ Telegram 定时签到工具，C++17 编写，本地直接连接 Telegram DC，�
 
 - 托盘常驻，关闭主窗口只隐藏到托盘（Windows GUI）
 - 多个签到条目：每个条目有独立的目标用户名、消息内容、发送方式、时区和每日发送记录
+- 多账号并行：每个账号有独立的 Telegram 会话、配置、定时计划和后台 Worker 线程，同时在线，互不影响；在 GUI 或 TUI 中切换查看的账号，后台所有账号继续运行
+- 模板：把当前条目的目标、消息、发送方式和时区保存为共享模板，之后可在任意账号逐一添加；删除模板不会删除账号里已添加的条目
 - 固定时间（24 小时制 `HH:MM`）或指定范围 `[开始, 结束]` 内随机取一个分钟，只在范围内触发
 - 每条可选择 IANA 时区（如 `Asia/Shanghai`、`America/New_York`、`UTC`），时间按所选时区计算，支持夏令时
 - 用 Telegram 官方客户端扫码登录，内置 Telegram Desktop 客户端凭据
@@ -37,6 +39,7 @@ src/
   mtproto.*     MTProto TCP full 传输、DH 握手、加密消息、RPC
   telegram.*    Telegram API 请求构造与响应解析
   config.*      多条目配置、账号状态、会话持久化
+  profile.*     账号注册表、共享模板与多账号 AccountManager
   scheduler.*   时区映射、UTC 规划与范围内随机时间
   worker.*      后台线程：连接、扫码登录、按条目定时发送
   qrwnd.*       二维码窗口（GDI 绘制）
@@ -95,7 +98,7 @@ build\tg-selftest.exe unit
 build\tg-selftest.exe net
 ```
 
-`unit` 验证 SHA1、SHA256、PBKDF2、AES-IGE 向量、模幂、时区换算、夏令时、固定/随机时间规划和每条每日去重；`net` 需要能直连 Telegram DC，用来自测握手、`GetConfig`、`GetState` 与二维码登录令牌导出。
+`unit` 验证 SHA1、SHA256、PBKDF2、AES-IGE 向量、模幂、时区换算、夏令时、固定/随机时间规划、每条每日去重，以及多账号目录隔离、模板保存/应用/删除；`net` 需要能直连 Telegram DC，用来自测握手、`GetConfig`、`GetState` 与二维码登录令牌导出。
 
 ## 使用 TUI（Windows / Linux 无头）
 
@@ -120,15 +123,43 @@ tgAutoCheckin-tui.exe
 | `s` | 立即发送当前条目（不受每日定时限制） |
 | `p` | 输入两步验证密码 |
 | `↑` / `↓` | 切换条目 |
+| `Tab` | 切换到下一个账号（每个账号独立登录、独立条目） |
+| `n` | 新建账号并切换过去 |
+| `m` | 重命名当前账号 |
+| `x` | 删除当前账号（主账号不可删除，本地数据保留为备份） |
+| `t` | 把当前选中的条目保存为共享模板 |
+| `u` | 从共享模板选择编号，在当前账号添加一个条目 |
+| `v` | 删除共享模板（已添加的条目保留） |
 | `q` | 退出 |
 
 无头服务器或 SSH 场景下，TUI 只需要终端即可运行；在 systemd 这类没有 TTY 的环境里可直接以行命令模式运行（stdin 为标准输入）：
 
 ```bash
-printf 'status\nentries\nlog\nquit\n' | ./tgAutoCheckin-tui
+printf 'accounts\nentries\nquit\n' | ./tgAutoCheckin-tui
 ```
 
-支持的行命令：`status`、`entries`、`log`、`login`、`send <序号>`、`password <密码>`、`quit`。`--offline` 只读写本地配置，不连接 Telegram，用于排障。
+支持的行命令：
+
+| 命令 | 功能 |
+|---|---|
+| `status` | 当前账号连接、登录状态与下次定时 |
+| `accounts` | 列出全部账号及状态 |
+| `use <序号>` | 切换当前操作的账号 |
+| `account-add [名称]` | 新建账号并切换过去 |
+| `account-rename <名称>` | 重命名当前账号 |
+| `account-delete` | 删除当前非主账号，本地数据保留为备份 |
+| `entries` | 列出当前账号的条目 |
+| `templates` | 列出共享模板 |
+| `template-save <条目序号> <名称>` | 把当前账号的指定条目保存为模板 |
+| `template-add <模板序号>` | 把模板添加到当前账号 |
+| `template-delete <模板序号>` | 删除共享模板 |
+| `log` | 当前账号的运行日志 |
+| `login` | 当前账号扫码登录 |
+| `send <条目序号>` | 当前账号立即发送指定条目 |
+| `password <密码>` | 当前账号两步验证密码 |
+| `quit` | 退出 |
+
+`--offline` 只读写本地账号、条目和模板，不连接 Telegram，可用于在服务器上先配置模板与条目。
 
 Linux 数据目录为 `$XDG_CONFIG_HOME/tgAutoCheckin`（未设置时为 `~/.config/tgAutoCheckin`）；`session.json` 权限为 `0600`。Linux 不自动导入旧版 Python TUI 的会话；原 Windows 目录下 `session.json` 可手工复制到 Linux 数据目录复用（如服务器仍认可该会话）。
 
@@ -136,17 +167,19 @@ Linux 数据目录为 `$XDG_CONFIG_HOME/tgAutoCheckin`（未设置时为 `~/.con
 
 ### Windows（`tgAutoCheckin.exe`）
 
-1. 运行 `tgAutoCheckin.exe`，主窗口左侧列出所有条目。首次启动默认一个条目：`@zakadeep_bot`、`/checkin`、固定时间 `09:00`、`Asia/Shanghai`。
-2. 点“扫码登录”，弹出二维码窗口。用已登录 Telegram 账号的手机客户端扫码并确认。
-3. 二维码过期会自动刷新；登录成功后状态栏显示账号。
-4. 左侧“添加条目”/“删除条目”管理多个条目；选中某条后在右侧修改目标用户名、消息、发送方式、时间和时区，再点“保存设置”。切换条目时未保存的修改会先记在本次界面会话中，点保存后写入配置。
+1. 运行 `tgAutoCheckin.exe`。顶部“当前账号”下拉框列出全部账号，右侧“新建账号 / 重命名 / 删除账号”维护账号；主账号不可删除。首次启动默认一个条目：`@zakadeep_bot`、`/checkin`、固定时间 `09:00`、`Asia/Shanghai`。
+2. 点“扫码登录”，弹出二维码窗口。用已登录 Telegram 账号的手机客户端扫码并确认。每个账号扫码登录自己的会话，互不共用。
+3. 二维码过期会自动刷新；登录成功后状态栏显示当前账号。
+4. 左侧“添加条目”/“删除条目”管理当前账号的多个条目；选中某条后在右侧修改目标用户名、消息、发送方式、时间和时区，再点“保存设置”。切换条目时未保存的修改会先记在本次界面会话中，点保存后写入配置。
 5. “固定时间”只使用发送时间；“范围内随机”使用开始时间和结束时间，结束不能早于开始。
-6. 关闭窗口只隐藏到托盘。右键托盘图标可打开主界面、立即发送、重新扫码登录或退出。
-7. “立即发送”发送当前选中条目的目标与消息，不受每日定时限制，也不会改变该条目的每日定时记录。
+6. 右侧“模板”区域：选中条目后点“条目存为模板”，输入名称保存；在“模板”下拉框选一个模板，再点“添加到账号”，会在当前账号生成一个条目；“删除模板”只删除模板，不影响账号已有条目。
+7. 切换“当前账号”会自动保存切换前界面里的条目修改，后台所有账号的工作线程保持运行。点击“扫码登录 / 立即发送 / 两步验证”只针对当前账号。
+8. 关闭窗口只隐藏到托盘。右键托盘图标可打开主界面、立即发送当前条目、扫码登录当前账号或退出。
+9. “立即发送”发送当前选中条目的目标与消息，不受每日定时限制，也不会改变该条目的每日定时记录。
 
 ### Linux（`tgAutoCheckin-gui`）
 
-与 Windows GUI 相同的条目列表、编辑区和日志布局：左侧条目列表，右侧目标/消息/模式/时间/时区，底部“保存设置 / 扫码登录 / 立即发送”与两步验证输入框，日志区实时滚动。扫码登录时弹出独立窗口显示二维码图片与链接；提示信息出现在右上角浮层并自动消失。关闭主窗口直接退出程序（Linux 版无托盘）。
+顶部“账号”下拉框与“新建账号 / 重命名 / 删除账号”维护多账号；左侧当前账号的条目列表，右侧模板选择与“条目存为模板 / 添加到账号 / 删除模板”。编辑区包含目标/消息/模式/时间/时区、“保存设置 / 扫码登录 / 立即发送”和两步验证输入框，日志区实时滚动。扫码登录时弹出独立窗口显示二维码图片与链接；提示信息出现在右上角浮层并自动消失。关闭主窗口直接退出程序（Linux 版无托盘），后台所有账号同时连接、各自定时发送。
 
 运行依赖：GTK3（Ubuntu/Debian：`sudo apt-get install libgtk-3-0`）。
 
@@ -164,9 +197,11 @@ Linux 数据目录为 `$XDG_CONFIG_HOME/tgAutoCheckin`（未设置时为 `~/.con
 
 Windows：`%LOCALAPPDATA%\tgAutoCheckin\`；Linux：`$XDG_CONFIG_HOME/tgAutoCheckin` 或 `~/.config/tgAutoCheckin`。
 
-- `config.json`：`entries` 数组，每项含 `id`、`target`、`message`、`random_time`、`start_time`、`end_time`、`zone`（IANA 时区名）、`last_send_date`、`planned_utc`（当前计划的 UTC 秒）
-- `state.json`：`logged_in`、`self_username`、`self_name`
-- `session.json`：MTProto auth key、DC 信息、数据中心列表
+- `accounts.json`：`accounts` 数组（`id`、`label`）和共享的 `templates` 数组（`id`、`name`、`target`、`message`、`random_time`、`start_time`、`end_time`、`zone`）
+- 主账号（`default`）：`config.json`、`state.json`、`session.json` 保持在数据目录根下，兼容旧版本
+- 其他账号：`accounts/<id>/config.json`、`state.json`、`session.json`，每个账号独立目录和权限
+- `config.json`：`entries` 数组，每项含 `id`、`target`、`message`、`random_time`、`start_time`、`end_time`、`zone`（IANA 时区名）、`last_send_date`、`planned_utc`（当前计划的 UTC 秒），从模板添加的条目另带 `template_id`
+- 删除账号会把对应目录改名为 `accounts/<id>.removed-<时间戳>` 作为本地备份，不会直接删除会话文件
 
 旧版单条配置（`target`、`message`、`send_time`）可读取，会自动转为默认本机时区的单条目配置。旧版 Python TUI 会话若服务器仍然认可则直接复用，不需要重新扫码；已被服务器吊销的会话仍然需要扫码。
 
@@ -186,6 +221,8 @@ Windows：`%LOCALAPPDATA%\tgAutoCheckin\`；Linux：`$XDG_CONFIG_HOME/tgAutoChec
 - 不处理 Telegram 推送更新，仅做请求-响应收发；长时间空闲靠 `PingDelayDisconnect` 与断线重连维持。
 - 目标只按用户名解析为 Telegram 用户（含机器人）；群组/频道暂不提供入口。
 - Windows 二维码窗口与主界面为原生 Win32 控件；Linux GUI 使用 GTK3 标准控件。
+- 模板是复制到账号条目里的快照：创建后修改或删除模板不会同步修改已添加的条目；需要更新时可在账号内编辑条目或重新添加。
+- 多账号并行时为每个账号各开一条 MTProto 连接和一个后台线程，账号数量多时连接数和内存随账号数线性增加。
 
 ## 许可
 

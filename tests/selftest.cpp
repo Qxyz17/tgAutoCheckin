@@ -15,7 +15,9 @@ static int failures = 0;
 static Bytes as_bytes(const std::string& s) { return Bytes(s.begin(), s.end()); }
 
 #include "../src/config.hpp"
+#include "../src/profile.hpp"
 #include "../src/scheduler.hpp"
+#include <filesystem>
 #include <cstdio>
 
 static int64_t utc_of(int y, int mo, int d, int h, int mi) {
@@ -76,6 +78,97 @@ static int scheduler_tests() {
     return failures == 0 ? 0 : 1;
 }
 
+static int profile_tests() {
+    namespace fs = std::filesystem;
+    const int before = failures;
+    std::string oldVal;
+    bool hadOld = false;
+#ifdef _WIN32
+    wchar_t oldBuf[4096];
+    DWORD oldN = GetEnvironmentVariableW(L"LOCALAPPDATA", oldBuf, 4096);
+    if (oldN > 0 && oldN < 4096) { hadOld = true; oldVal = wide_to_utf8(std::wstring(oldBuf, oldN)); }
+#else
+    const char* oldEnv = getenv("XDG_CONFIG_HOME");
+    if (oldEnv) { hadOld = true; oldVal = oldEnv; }
+#endif
+    fs::path tmp = fs::current_path() / ("tgac_profile_" + make_entry_id().substr(0, 12));
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+    if (ec) { CHECK(false, "profile temp dir"); return 1; }
+#ifdef _WIN32
+    SetEnvironmentVariableW(L"LOCALAPPDATA", tmp.wstring().c_str());
+#else
+    setenv("XDG_CONFIG_HOME", tmp.string().c_str(), 1);
+#endif
+
+    std::string tid;
+    std::string id2;
+    {
+        AccountManager mgr(true);
+        auto accts = mgr.accounts();
+        CHECK(accts.size() == 1 && accts[0].id == kDefaultAccountId, "profile default account");
+        CHECK(config_path() != config_path("second"), "profile account config path isolated");
+        MessageTemplate t;
+        t.name = L"签到";
+        t.target = L"@bot";
+        t.message = L"/checkin";
+        t.start_time = L"09:00";
+        t.zone = L"UTC";
+        tid = mgr.createTemplate(t);
+        CHECK(!tid.empty(), "profile create template");
+        auto tpls = mgr.templates();
+        CHECK(tpls.size() == 1 && tpls[0].id == tid && tpls[0].zone == L"UTC", "profile template persisted");
+        CHECK(mgr.createAccount(L"小号", id2) && id2 != kDefaultAccountId, "profile create account");
+        CHECK(mgr.accounts().size() == 2, "profile account count");
+        CHECK(config_path(id2) != config_path(), "profile account config path isolated after create");
+        CHECK(mgr.renameAccount(id2, L"工作号"), "profile rename account");
+        mgr.startAll();
+        std::string err;
+        CHECK(mgr.addTemplateToAccount(tid, id2, err), "profile apply template to second account");
+        CHECK(mgr.addTemplateToAccount(tid, kDefaultAccountId, err), "profile apply template to default account");
+        mgr.worker(id2)->waitIdle(2000);
+        mgr.worker(kDefaultAccountId)->waitIdle(2000);
+        AppConfig c2;
+        CHECK(load_config(c2, id2) && c2.entries.size() == 2, "profile second account entries saved");
+        bool found = false;
+        for (const auto& en : c2.entries) {
+            if (en.template_id == tid && en.target == L"@bot" && en.message == L"/checkin" && en.zone == L"UTC") found = true;
+        }
+        CHECK(found, "profile template entry fields");
+        AppConfig c1;
+        CHECK(load_config(c1) && c1.entries.size() == 2, "profile default account entries saved");
+        mgr.stopAll();
+    }
+    {
+        AccountManager mgr(true);
+        auto accts = mgr.accounts();
+        CHECK(accts.size() == 2, "profile reload accounts");
+        CHECK(accts.size() == 2 && accts[1].label == L"工作号", "profile reload account label");
+        auto tpls = mgr.templates();
+        CHECK(tpls.size() == 1 && tpls[0].id == tid && tpls[0].name == L"签到", "profile reload templates");
+        CHECK(mgr.deleteTemplate(tid), "profile delete template");
+        CHECK(!mgr.deleteAccount(kDefaultAccountId), "profile default account cannot be deleted");
+        if (accts.size() == 2) CHECK(mgr.deleteAccount(accts[1].id), "profile delete second account");
+        mgr.stopAll();
+    }
+    {
+        AccountManager mgr(true);
+        CHECK(mgr.accounts().size() == 1, "profile delete account persisted");
+        CHECK(mgr.templates().empty(), "profile delete template persisted");
+    }
+
+#ifdef _WIN32
+    if (hadOld) SetEnvironmentVariableW(L"LOCALAPPDATA", utf8_to_wide(oldVal).c_str());
+    else SetEnvironmentVariableW(L"LOCALAPPDATA", nullptr);
+#else
+    if (hadOld) setenv("XDG_CONFIG_HOME", oldVal.c_str(), 1);
+    else unsetenv("XDG_CONFIG_HOME");
+#endif
+    std::error_code ec2;
+    fs::remove_all(tmp, ec2);
+    return failures == before ? 0 : 1;
+}
+
 static int unit_tests() { std::setvbuf(stdout, nullptr, _IONBF, 0); std::printf("start unit\n");
     CHECK(to_hex(sha1(as_bytes("abc").data(), 3)) == std::string("a9993e364706816aba3e25717850c26c9cd0d89d"), "sha1 abc");
     CHECK(to_hex(sha256(as_bytes("abc").data(), 3)) == std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "sha256 abc");
@@ -91,6 +184,7 @@ static int unit_tests() { std::setvbuf(stdout, nullptr, _IONBF, 0); std::printf(
     CHECK(bn_cmp_be(Bytes{ 0, 5 }, Bytes{ 5 }) == 0, "bn_cmp");
     CHECK(base64url_nopad(Bytes{ 1, 2, 3 }) == std::string("AQID"), "b64url");
     scheduler_tests();
+    profile_tests();
     return failures == 0 ? 0 : 1;
 }
 
@@ -243,6 +337,4 @@ int main(int argc, char** argv) {
     if (mode == "pyimport") return pyimport_test();
     return 2;
 }
-
-
 

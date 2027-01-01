@@ -7,9 +7,12 @@
 
 namespace tgc {
 
+inline constexpr const char* kDefaultAccountId = "default";
+
 // 每天发送一次条目：固定 HH:MM 或 [start, end] 分钟内随机
 struct Entry {
     std::string id;
+    std::string template_id;
     std::wstring target = L"@zakadeep_bot";
     std::wstring message = L"/checkin";
     bool random_time = false;
@@ -32,18 +35,24 @@ struct AppRuntime {
 };
 
 std::wstring data_dir();
-std::wstring config_path();
-std::wstring session_path();
-std::wstring state_path();
+std::wstring accounts_path();
+std::wstring account_dir(const std::string& account_id = kDefaultAccountId);
+std::wstring config_path(const std::string& account_id = kDefaultAccountId);
+std::wstring session_path(const std::string& account_id = kDefaultAccountId);
+std::wstring state_path(const std::string& account_id = kDefaultAccountId);
+bool account_id_valid(const std::string& id);
 
-bool load_config(AppConfig& cfg);
-bool save_config(const AppConfig& cfg);
-bool load_runtime(AppRuntime& st);
-bool save_runtime(const AppRuntime& st);
+std::string read_text_file(const std::wstring& path);
+bool write_text_file(const std::wstring& path, const std::string& s, bool private_file = false);
 
-bool load_session(AuthState& st);
-bool save_session(const AuthState& st);
-void clear_session();
+bool load_config(AppConfig& cfg, const std::string& account_id = kDefaultAccountId);
+bool save_config(const AppConfig& cfg, const std::string& account_id = kDefaultAccountId);
+bool load_runtime(AppRuntime& st, const std::string& account_id = kDefaultAccountId);
+bool save_runtime(const AppRuntime& st, const std::string& account_id = kDefaultAccountId);
+
+bool load_session(AuthState& st, const std::string& account_id = kDefaultAccountId);
+bool save_session(const AuthState& st, const std::string& account_id = kDefaultAccountId);
+void clear_session(const std::string& account_id = kDefaultAccountId);
 bool import_python_session(AuthState& st);
 
 bool parse_time_hhmm(const std::wstring& s, int& hh, int& mm);

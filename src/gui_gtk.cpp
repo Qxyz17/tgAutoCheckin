@@ -2,6 +2,7 @@
 #include "scheduler.hpp"
 #include "util.hpp"
 #include "config.hpp"
+#include "profile.hpp"
 #include "qrcodegen.hpp"
 
 #include <gtk/gtk.h>
@@ -49,7 +50,16 @@ struct GtkApp {
     GtkWidget* toastLabel = nullptr;
     guint toastTimer = 0;
 
-    std::unique_ptr<Worker> worker;
+    std::unique_ptr<AccountManager> manager;
+    Worker* worker = nullptr;
+    std::string accountId;
+    std::vector<AccountInfo> accounts;
+    std::vector<MessageTemplate> templates;
+    GtkWidget* accountCombo = nullptr;
+    GtkWidget* tplCombo = nullptr;
+    bool loadingAccounts = false;
+    bool loadingTemplates = false;
+    std::string lastLogText;
     std::vector<Entry> entries;
     std::vector<ZoneOption> zones;
     int selected = -1;
@@ -266,7 +276,6 @@ static void closeQr(GtkWidget*, gpointer) {
     a->qrImage = nullptr;
     a->qrLabel = nullptr;
     a->qrCountLabel = nullptr;
-    a->lastQrShown.clear();
 }
 
 static GdkPixbuf* makeQrPixbuf(const std::wstring& url) {
@@ -330,6 +339,7 @@ static void ensureQrDialog(GtkApp* a) {
 static void updateQrDialog(GtkApp* a, const UiSnapshot& s) {
     if (!s.qrVisible) {
         if (a->qrDialog) closeQr(nullptr, nullptr);
+        a->lastQrShown.clear();
         return;
     }
     std::string url = wide(s.qrUrl);
@@ -370,10 +380,10 @@ static void refreshUi(GtkApp* a) {
     std::string next = s.nextSend.empty() ? "--" : wide(s.nextSend);
     gtk_label_set_text(GTK_LABEL(a->nextLabel), ("下次定时：" + next).c_str());
 
-    if (s.log.size() != a->lastLogCount) {
-        std::string all;
-        size_t start = s.log.size() > 300 ? s.log.size() - 300 : 0;
-        for (size_t i = start; i < s.log.size(); i++) { all += wide(s.log[i]); all += "\n"; }
+    std::string all;
+    size_t start = s.log.size() > 300 ? s.log.size() - 300 : 0;
+    for (size_t i = start; i < s.log.size(); i++) { all += wide(s.log[i]); all += "\n"; }
+    if (all != a->lastLogText) {
         gtk_text_buffer_set_text(a->logBuf, all.c_str(), -1);
         GtkTextIter end;
         gtk_text_buffer_get_end_iter(a->logBuf, &end);
@@ -382,7 +392,7 @@ static void refreshUi(GtkApp* a) {
         gtk_text_buffer_move_mark(a->logBuf, mark, &end);
         gtk_text_buffer_place_cursor(a->logBuf, &end);
         gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(a->logView), mark);
-        a->lastLogCount = s.log.size();
+        a->lastLogText = all;
     }
 
     if (s.passwordNeeded != a->passwordShown) {
@@ -398,6 +408,183 @@ static void refreshUi(GtkApp* a) {
     }
 
     updateQrDialog(a, s);
+}
+
+static bool promptText(GtkApp* a, const char* title, const char* prompt, std::string& value) {
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(title, a && a->window ? GTK_WINDOW(a->window) : nullptr,
+        GTK_DIALOG_MODAL, "确定", GTK_RESPONSE_OK, "取消", GTK_RESPONSE_CANCEL, nullptr);
+    GtkWidget* box = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    gtk_container_set_border_width(GTK_CONTAINER(box), 12);
+    gtk_box_pack_start(GTK_BOX(box), makeLabel(prompt), FALSE, FALSE, 6);
+    GtkWidget* entry = gtk_entry_new();
+    gtk_entry_set_text(GTK_ENTRY(entry), value.c_str());
+    gtk_entry_set_activates_default(GTK_ENTRY(entry), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), entry, FALSE, FALSE, 6);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_OK);
+    gtk_widget_show_all(dlg);
+    bool ok = gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_OK;
+    if (ok) value = gtk_entry_get_text(GTK_ENTRY(entry));
+    gtk_widget_destroy(dlg);
+    return ok;
+}
+
+static bool confirmDialog(GtkApp* a, const char* title, const char* message) {
+    GtkWidget* dlg = gtk_message_dialog_new(a && a->window ? GTK_WINDOW(a->window) : nullptr,
+        GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION, GTK_BUTTONS_YES_NO, "%s", message);
+    gtk_window_set_title(GTK_WINDOW(dlg), title);
+    int resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    return resp == GTK_RESPONSE_YES;
+}
+
+static void fillAccountCombo(GtkApp* a) {
+    if (!a || !a->manager || !a->accountCombo) return;
+    a->loadingAccounts = true;
+    a->accounts = a->manager->accounts();
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(a->accountCombo));
+    int active = 0;
+    for (size_t i = 0; i < a->accounts.size(); i++) {
+        std::string text = wide(a->accounts[i].label);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(a->accountCombo), text.c_str());
+        if (a->accounts[i].id == a->accountId) active = (int)i;
+    }
+    if (!a->accounts.empty()) gtk_combo_box_set_active(GTK_COMBO_BOX(a->accountCombo), active);
+    a->loadingAccounts = false;
+}
+
+static void fillTemplateCombo(GtkApp* a) {
+    if (!a || !a->manager || !a->tplCombo) return;
+    a->loadingTemplates = true;
+    a->templates = a->manager->templates();
+    gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(a->tplCombo));
+    for (size_t i = 0; i < a->templates.size(); i++) {
+        std::string text = wide(a->templates[i].name + L"  " + a->templates[i].target);
+        gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(a->tplCombo), text.c_str());
+    }
+    if (!a->templates.empty()) gtk_combo_box_set_active(GTK_COMBO_BOX(a->tplCombo), 0);
+    else gtk_combo_box_set_active(GTK_COMBO_BOX(a->tplCombo), -1);
+    a->loadingTemplates = false;
+}
+
+static void selectAccount(GtkApp* a, const std::string& id) {
+    if (!a || !a->manager) return;
+    a->accountId = id;
+    a->worker = a->manager->worker(id);
+    AppConfig cfg = a->worker ? a->worker->configSnapshot() : AppConfig{};
+    a->entries = cfg.entries;
+    a->selected = a->entries.empty() ? -1 : 0;
+    fillEntryList(a);
+    if (a->selected >= 0) loadEntryToUi(a, a->selected);
+    refreshUi(a);
+}
+
+static void switchAccount(GtkApp* a, const std::string& id) {
+    if (!a || !a->manager) return;
+    if (a->worker && a->accountId == id) return;
+    if (a->worker) {
+        if (a->selected >= 0) captureEntryFromUi(a, a->selected);
+        AppConfig old = a->worker->configSnapshot();
+        old.entries = a->entries;
+        a->worker->cmdSave(old);
+    }
+    selectAccount(a, id);
+}
+
+static void onAccountChanged(GtkComboBox* combo, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || a->loadingAccounts || !a->manager) return;
+    int idx = gtk_combo_box_get_active(combo);
+    auto accts = a->manager->accounts();
+    if (idx < 0 || idx >= (int)accts.size()) return;
+    switchAccount(a, accts[(size_t)idx].id);
+}
+
+static void onNewAccount(GtkButton*, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || !a->manager) return;
+    std::string label;
+    if (!promptText(a, "新建账号", "账号名称（留空自动命名）：", label)) return;
+    std::string id;
+    if (!a->manager->createAccount(wstr(label), id)) { showToast("创建账号失败"); return; }
+    switchAccount(a, id);
+    fillAccountCombo(a);
+    showToast("已创建账号");
+}
+
+static void onRenameAccount(GtkButton*, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || !a->manager || !a->worker) return;
+    std::string label;
+    for (const auto& x : a->manager->accounts()) {
+        if (x.id == a->accountId) { label = wide(x.label); break; }
+    }
+    if (label.empty()) label = "账号";
+    if (!promptText(a, "重命名账号", "账号名称：", label) || label.empty()) return;
+    if (!a->manager->renameAccount(a->accountId, wstr(label))) { showToast("重命名失败"); return; }
+    fillAccountCombo(a);
+    showToast("已重命名");
+}
+
+static void onDeleteAccount(GtkButton*, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || !a->manager) return;
+    if (a->accountId == kDefaultAccountId) { showToast("主账号不能删除"); return; }
+    if (!confirmDialog(a, "删除账号", "删除当前账号及其本地配置？本地会话数据会保留为备份。")) return;
+    if (!a->manager->deleteAccount(a->accountId)) { showToast("删除账号失败"); return; }
+    a->worker = nullptr;
+    a->accountId.clear();
+    selectAccount(a, kDefaultAccountId);
+    fillAccountCombo(a);
+    showToast("账号已删除");
+}
+
+static void onTplCreate(GtkButton*, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || !a->manager || !a->worker) return;
+    if (a->selected >= 0) captureEntryFromUi(a, a->selected);
+    if (a->selected < 0 || a->selected >= (int)a->entries.size()) { showToast("请先选择条目"); return; }
+    if (!validateEntries(a)) return;
+    const Entry& en = a->entries[(size_t)a->selected];
+    std::string name = wide(en.target + L" " + en.message);
+    if (!promptText(a, "保存为模板", "模板名称：", name) || name.empty()) return;
+    MessageTemplate t = template_from_entry(wstr(name), en);
+    std::string id = a->manager->createTemplate(t);
+    if (id.empty()) { showToast("模板保存失败"); return; }
+    fillTemplateCombo(a);
+    a->templates = a->manager->templates();
+    for (size_t i = 0; i < a->templates.size(); i++) {
+        if (a->templates[i].id == id) { gtk_combo_box_set_active(GTK_COMBO_BOX(a->tplCombo), (int)i); break; }
+    }
+    showToast("模板已保存");
+}
+
+static void onTplApply(GtkButton*, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || !a->manager || !a->worker) return;
+    int idx = gtk_combo_box_get_active(GTK_COMBO_BOX(a->tplCombo));
+    auto tpls = a->manager->templates();
+    if (idx < 0 || idx >= (int)tpls.size()) { showToast("请先选择模板"); return; }
+    if (a->selected >= 0) captureEntryFromUi(a, a->selected);
+    a->entries.push_back(entry_from_template(tpls[(size_t)idx]));
+    a->selected = (int)a->entries.size() - 1;
+    AppConfig cfg = a->worker->configSnapshot();
+    cfg.entries = a->entries;
+    a->worker->cmdSave(cfg);
+    fillEntryList(a);
+    loadEntryToUi(a, a->selected);
+    showToast("已添加模板到当前账号");
+}
+
+static void onTplDelete(GtkButton*, gpointer) {
+    GtkApp* a = g_app;
+    if (!a || !a->manager) return;
+    int idx = gtk_combo_box_get_active(GTK_COMBO_BOX(a->tplCombo));
+    auto tpls = a->manager->templates();
+    if (idx < 0 || idx >= (int)tpls.size()) { showToast("请先选择模板"); return; }
+    if (!confirmDialog(a, "删除模板", "删除选中的模板？账号中已添加的条目会保留。")) return;
+    if (!a->manager->deleteTemplate(tpls[(size_t)idx].id)) { showToast("删除模板失败"); return; }
+    fillTemplateCombo(a);
+    showToast("模板已删除");
 }
 
 static void onWorkerDirty() {
@@ -416,7 +603,7 @@ static void destroyApp() {
     if (!a) return;
     if (a->tickId) { g_source_remove(a->tickId); a->tickId = 0; }
     if (a->toastTimer) { g_source_remove(a->toastTimer); a->toastTimer = 0; }
-    if (a->worker) a->worker->stop();
+    if (a->manager) a->manager->stopAll();
     g_app = nullptr;
 }
 
@@ -456,6 +643,17 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(top), a->accountLabel, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(top), a->nextLabel, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(root), top, FALSE, FALSE, 0);
+
+    GtkWidget* accountBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(accountBar), makeLabel("账号"), FALSE, FALSE, 0);
+    a->accountCombo = gtk_combo_box_text_new();
+    gtk_widget_set_hexpand(a->accountCombo, TRUE);
+    g_signal_connect(a->accountCombo, "changed", G_CALLBACK(onAccountChanged), nullptr);
+    gtk_box_pack_start(GTK_BOX(accountBar), a->accountCombo, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(accountBar), makeButton("新建账号", G_CALLBACK(onNewAccount)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(accountBar), makeButton("重命名", G_CALLBACK(onRenameAccount)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(accountBar), makeButton("删除账号", G_CALLBACK(onDeleteAccount)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), accountBar, FALSE, FALSE, 0);
 
     GtkWidget* body = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
 
@@ -525,6 +723,16 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(actions), makeButton("立即发送", G_CALLBACK(onSendNow)), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(right), actions, FALSE, FALSE, 0);
 
+    GtkWidget* tplBar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_pack_start(GTK_BOX(tplBar), makeLabel("模板"), FALSE, FALSE, 0);
+    a->tplCombo = gtk_combo_box_text_new();
+    gtk_widget_set_hexpand(a->tplCombo, TRUE);
+    gtk_box_pack_start(GTK_BOX(tplBar), a->tplCombo, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(tplBar), makeButton("条目存为模板", G_CALLBACK(onTplCreate)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tplBar), makeButton("添加到账号", G_CALLBACK(onTplApply)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(tplBar), makeButton("删除模板", G_CALLBACK(onTplDelete)), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(right), tplBar, FALSE, FALSE, 0);
+
     GtkWidget* passBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     a->hintLabel = makeLabel("两步验证");
     a->passEntry = gtk_entry_new();
@@ -574,16 +782,22 @@ int main(int argc, char** argv) {
         gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(a->zoneCombo), text.c_str());
     }
 
-    a->worker = std::make_unique<Worker>(nullptr);
-    a->worker->setNotifyCallback([] { onWorkerDirty(); });
-    AppConfig cfg = a->worker->configSnapshot();
+    a->manager = std::make_unique<AccountManager>();
+    a->manager->setNotifyCallback([] { onWorkerDirty(); });
+    a->manager->startAll();
+    a->accounts = a->manager->accounts();
+    a->accountId = a->accounts.empty() ? std::string(kDefaultAccountId) : a->accounts[0].id;
+    a->worker = a->manager->worker(a->accountId);
+    AppConfig cfg = a->worker ? a->worker->configSnapshot() : AppConfig{};
     a->entries = cfg.entries;
-    if (a->selected < 0 && !a->entries.empty()) a->selected = 0;
+    a->selected = a->entries.empty() ? -1 : 0;
 
     GtkTreeSelection* sel = gtk_tree_view_get_selection(GTK_TREE_VIEW(a->list));
     g_signal_connect(sel, "changed", G_CALLBACK(onSelection), nullptr);
+    fillAccountCombo(a);
+    fillTemplateCombo(a);
     fillEntryList(a);
-    if (!a->entries.empty()) loadEntryToUi(a, 0);
+    if (a->selected >= 0) loadEntryToUi(a, 0);
 
     gtk_widget_show_all(a->window);
     if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->randomRadio))) gtk_widget_show(a->endRow);
@@ -591,12 +805,11 @@ int main(int argc, char** argv) {
     gtk_revealer_set_reveal_child(GTK_REVEALER(a->toastRevealer), FALSE);
     refreshUi(a);
 
-    a->worker->start();
     a->tickId = g_timeout_add(250, onTick, nullptr);
 
     gtk_main();
 
-    if (a->worker) a->worker->stop();
+    if (a->manager) a->manager->stopAll();
     delete a;
     g_app = nullptr;
     return 0;

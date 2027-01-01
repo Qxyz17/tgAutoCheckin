@@ -78,6 +78,7 @@ set(TGC_TL_SOURCES
     src/mtproto.cpp
     src/telegram.cpp
     src/config.cpp
+    src/profile.cpp
     src/scheduler.cpp
     src/util.cpp
     src/worker.cpp

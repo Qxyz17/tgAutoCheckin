@@ -25,15 +25,16 @@ static std::wstring now_hms_local() {
     return buf;
 }
 
-Worker::Worker(void* notifyWnd) : hwnd_(notifyWnd) {
-    load_config(cfg_);
+Worker::Worker(void* notifyWnd, std::string accountId, bool offline)
+    : hwnd_(notifyWnd), accountId_(std::move(accountId)), offline_(offline) {
+    load_config(cfg_, accountId_);
     if (cfg_.entries.empty()) {
         Entry en;
         en.id = make_entry_id();
         en.zone = current_zone_key();
         cfg_.entries.push_back(en);
     }
-    load_runtime(rt_);
+    load_runtime(rt_, accountId_);
     if (rt_.logged_in) {
         snap_.loggedIn = true;
         snap_.account = rt_.self_username.empty() ? L"已登录" : (L"@" + rt_.self_username);
@@ -57,6 +58,13 @@ void Worker::stop() {
         client_.reset();
     }
     connected_ = false;
+}
+
+bool Worker::waitIdle(int timeoutMs) {
+    std::unique_lock<std::mutex> lk(mtx_);
+    return cv_.wait_for(lk, std::chrono::milliseconds(timeoutMs), [this] {
+        return stop_.load() || (queue_.empty() && !busy_.load());
+    });
 }
 
 void Worker::post(std::function<void()> fn) {
@@ -100,6 +108,7 @@ static void clear_qr(UiSnapshot& s) {
 
 void Worker::cmdSave(const AppConfig& cfg) {
     post([this, cfg] {
+        std::lock_guard<std::recursive_mutex> lk(snapMtx_);
         const AppConfig oldCfg = cfg_;
         cfg_ = cfg;
         if (cfg_.entries.empty()) {
@@ -108,27 +117,23 @@ void Worker::cmdSave(const AppConfig& cfg) {
             en.zone = current_zone_key();
             cfg_.entries.push_back(en);
         }
-        {
-            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
-            for (auto& en : cfg_.entries) {
-                bool scheduleChanged = true;
-                for (const auto& old : oldCfg.entries) {
-                    if (old.id == en.id) {
-                        en.last_send_date = old.last_send_date;
-                        scheduleChanged = old.random_time != en.random_time || old.start_time != en.start_time
-                            || old.end_time != en.end_time || old.zone != en.zone;
-                        if (!scheduleChanged && en.planned_utc == 0) en.planned_utc = old.planned_utc;
-                        break;
-                    }
-                }
-                if (scheduleChanged || en.planned_utc == 0) {
-                    en.planned_utc = plan_entry_utc(en.zone, en.random_time, en.start_time, en.end_time, en.last_send_date, 0, now_unix_seconds());
+        for (auto& en : cfg_.entries) {
+            bool scheduleChanged = true;
+            for (const auto& old : oldCfg.entries) {
+                if (old.id == en.id) {
+                    en.last_send_date = old.last_send_date;
+                    scheduleChanged = old.random_time != en.random_time || old.start_time != en.start_time
+                        || old.end_time != en.end_time || old.zone != en.zone;
+                    if (!scheduleChanged && en.planned_utc == 0) en.planned_utc = old.planned_utc;
+                    break;
                 }
             }
-            updateNextSendLocked();
+            if (scheduleChanged || en.planned_utc == 0) {
+                en.planned_utc = plan_entry_utc(en.zone, en.random_time, en.start_time, en.end_time, en.last_send_date, 0, now_unix_seconds());
+            }
         }
-        if (!save_config(cfg_)) log(L"保存配置失败");
-        { std::lock_guard<std::recursive_mutex> lk(snapMtx_); updateNextSendLocked(); }
+        updateNextSendLocked();
+        if (!save_config(cfg_, accountId_)) log(L"保存配置失败");
         log(L"配置已保存");
         notify();
     });
@@ -142,6 +147,7 @@ AppConfig Worker::configSnapshot() {
 void Worker::cmdAppendLog(const std::wstring& line) { log(line); }
 
 void Worker::cmdLogin() {
+    if (offline_) { log(L"离线模式不连接 Telegram"); return; }
     post([this] {
         autoLoginTried_ = true;
         log(L"开始扫码登录");
@@ -150,6 +156,7 @@ void Worker::cmdLogin() {
 }
 
 void Worker::cmdSendNow(const std::wstring& target, const std::wstring& message) {
+    if (offline_) { log(L"离线模式不连接 Telegram"); return; }
     post([this, target, message] {
         log(L"立即发送到 " + target);
         std::string err;
@@ -161,6 +168,7 @@ void Worker::cmdSendNow(const std::wstring& target, const std::wstring& message)
 }
 
 void Worker::cmdPassword(const std::wstring& pwd) {
+    if (offline_) { log(L"离线模式不连接 Telegram"); return; }
     post([this, pwd] {
         std::string err;
         if (finishPassword(pwd, err)) {
@@ -211,13 +219,15 @@ void Worker::run() {
             std::unique_lock<std::mutex> lk(mtx_);
             cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return stop_.load() || !queue_.empty(); });
             if (stop_.load()) break;
-            if (!queue_.empty()) { fn = std::move(queue_.front()); queue_.pop_front(); }
+            if (!queue_.empty()) { fn = std::move(queue_.front()); queue_.pop_front(); busy_.store(true); }
         }
         if (fn) {
             { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.busy = true; }
             try { fn(); }
             catch (const std::exception& e) { log(L"操作异常：" + utf8_to_wide(e.what())); }
             { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.busy = false; }
+            busy_.store(false);
+            { std::lock_guard<std::mutex> lk(mtx_); cv_.notify_all(); }
             notify();
         }
         try { tick(); }
@@ -234,11 +244,11 @@ bool Worker::ensureConnected() {
         st.dc_id = 2;
         st.host = "149.154.167.51";
         st.port = 443;
-        if ((!load_session(st) || st.auth_key.size() != 256) && !pythonImportTried_) {
+        if ((!load_session(st, accountId_) || st.auth_key.size() != 256) && !pythonImportTried_ && accountId_ == kDefaultAccountId) {
             pythonImportTried_ = true;
             // 没有 C++ 会话时尝试复用旧版 Python TUI 的 Telethon 会话
             if (import_python_session(st)) {
-                save_session(st);
+                save_session(st, accountId_);
                 log(L"已导入 Python 会话");
             }
         }
@@ -248,7 +258,7 @@ bool Worker::ensureConnected() {
     client_->connect();
     connected_ = true;
     log(L"连接成功，保存会话");
-    bool saved = save_session(client_->auth());
+    bool saved = save_session(client_->auth(), accountId_);
     if (!saved) log(L"保存会话失败");
     return true;
 }
@@ -261,7 +271,7 @@ void Worker::fetchSelf() {
             rt_.logged_in = true;
             rt_.self_username = utf8_to_wide(me.username);
             rt_.self_name = utf8_to_wide(me.first_name);
-            save_runtime(rt_);
+            save_runtime(rt_, accountId_);
             std::lock_guard<std::recursive_mutex> lk(snapMtx_);
             snap_.loggedIn = true;
             snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
@@ -281,7 +291,7 @@ void Worker::doConnectLogin() {
             if (client_) { client_->close(); client_.reset(); }
             connected_ = false;
             authLoaded_ = false;
-            clear_session();
+            clear_session(accountId_);
         }
         if (!ensureConnected()) { log(L"无法连接 Telegram"); return; }
         { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.status = L"已连接"; clear_qr(snap_); snap_.passwordNeeded = false; }
@@ -327,12 +337,12 @@ void Worker::doConnectLogin() {
             if (parseLoginTokenMigrate(res, dc, mtok)) {
                 SelfUser me;
                 if (importOnDc(dc, mtok, me)) {
-                    if (!save_session(client_->auth())) log(L"保存会话失败");
+                    if (!save_session(client_->auth(), accountId_)) log(L"保存会话失败");
                     else log(L"会话已保存");
                     rt_.logged_in = true;
                     rt_.self_username = utf8_to_wide(me.username);
                     rt_.self_name = utf8_to_wide(me.first_name);
-                    save_runtime(rt_);
+                    save_runtime(rt_, accountId_);
                     std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                     clear_qr(snap_);
                     snap_.loggedIn = true;
@@ -434,7 +444,7 @@ bool Worker::finishPassword(const std::wstring& pwd, std::string& err) {
             rt_.logged_in = true;
             rt_.self_username = utf8_to_wide(me.username);
             rt_.self_name = utf8_to_wide(me.first_name);
-            save_runtime(rt_);
+            save_runtime(rt_, accountId_);
             std::lock_guard<std::recursive_mutex> lk(snapMtx_);
             snap_.loggedIn = true;
             snap_.account = me.username.empty() ? utf8_to_wide(me.first_name) : (L"@" + utf8_to_wide(me.username));
@@ -455,7 +465,7 @@ bool Worker::finishPassword(const std::wstring& pwd, std::string& err) {
 }
 
 void Worker::tick() {
-    if (stop_.load()) return;
+    if (stop_.load() || offline_) return;
     uint64_t nowTick = monotonic_ms();
     // 启动后自动连接并检查会话
     if (!autoLoginTried_) {
@@ -484,11 +494,11 @@ void Worker::tick() {
                     client_->invalidateAuth();
                     client_->close();
                     connected_ = false;
-                    clear_session();
+                    clear_session(accountId_);
                     rt_.logged_in = false;
                     rt_.self_username.clear();
                     rt_.self_name.clear();
-                    save_runtime(rt_);
+                    save_runtime(rt_, accountId_);
                     { std::lock_guard<std::recursive_mutex> lk(snapMtx_); snap_.loggedIn = false; snap_.account = L"未登录"; snap_.status = L"未登录"; }
                     log(L"未登录");
                 } else {
@@ -544,12 +554,12 @@ void Worker::tick() {
             Bytes res = client_->invoke(makeExportLoginToken());
             SelfUser me;
             if (parseLoginTokenSuccessAny(res, me)) {
-                if (!save_session(client_->auth())) log(L"保存会话失败");
+                if (!save_session(client_->auth(), accountId_)) log(L"保存会话失败");
                 else log(L"会话已保存");
                 rt_.logged_in = true;
                 rt_.self_username = utf8_to_wide(me.username);
                 rt_.self_name = utf8_to_wide(me.first_name);
-                save_runtime(rt_);
+                save_runtime(rt_, accountId_);
                 std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                 clear_qr(snap_);
                 snap_.loggedIn = true;
@@ -597,12 +607,12 @@ void Worker::tick() {
                             throw;
                         }
                         if (imported) {
-                            if (!save_session(client_->auth())) log(L"保存会话失败");
+                            if (!save_session(client_->auth(), accountId_)) log(L"保存会话失败");
                             else log(L"会话已保存");
                             rt_.logged_in = true;
                             rt_.self_username = utf8_to_wide(me.username);
                             rt_.self_name = utf8_to_wide(me.first_name);
-                            save_runtime(rt_);
+                            save_runtime(rt_, accountId_);
                             std::lock_guard<std::recursive_mutex> lk(snapMtx_);
                             clear_qr(snap_);
                             snap_.loggedIn = true;
@@ -650,7 +660,9 @@ void Worker::tick() {
     if (rt_.logged_in) {
         int64_t nowUtc = (int64_t)time(nullptr);
         bool dirty = false;
-        for (auto& en : cfg_.entries) {
+        std::vector<Entry> entries;
+        { std::lock_guard<std::recursive_mutex> lk(snapMtx_); entries = cfg_.entries; }
+        for (auto& en : entries) {
             if (!ensureEntryPlannedLocked(en, nowUtc)) continue;
             if (nowUtc < en.planned_utc) continue;
             if (en.last_send_date == today_for_zone(en.zone)) { en.planned_utc = 0; ensureEntryPlannedLocked(en, nowUtc); continue; }
@@ -689,11 +701,20 @@ void Worker::tick() {
             }
             notify();
         }
-        if (dirty) {
-            { std::lock_guard<std::recursive_mutex> lk(snapMtx_); normalizeEntriesLocked(); updateNextSendLocked(); }
-            save_config(cfg_);
-            notify();
+        {
+            std::lock_guard<std::recursive_mutex> lk(snapMtx_);
+            for (const auto& en : entries) {
+                for (auto& orig : cfg_.entries) {
+                    if (orig.id != en.id) continue;
+                    orig.last_send_date = en.last_send_date;
+                    orig.planned_utc = en.planned_utc;
+                    break;
+                }
+            }
+            updateNextSendLocked();
+            if (dirty && !save_config(cfg_, accountId_)) log(L"保存配置失败");
         }
+        if (dirty) notify();
     }
     return;
 }

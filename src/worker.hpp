@@ -32,13 +32,15 @@ struct UiSnapshot {
 
 class Worker {
 public:
-    explicit Worker(void* notifyWnd = nullptr);
+    explicit Worker(void* notifyWnd = nullptr, std::string accountId = kDefaultAccountId, bool offline = false);
     ~Worker();
     Worker(const Worker&) = delete;
     Worker& operator=(const Worker&) = delete;
 
     void start();
     void stop();
+    bool waitIdle(int timeoutMs);
+    const std::string& accountId() const { return accountId_; }
 
     void cmdSave(const AppConfig& cfg);
     void cmdLogin();
@@ -68,12 +70,15 @@ private:
     void updateNextSendLocked();
 
     void* hwnd_ = nullptr;
+    std::string accountId_;
+    bool offline_ = false;
     std::function<void()> notifyCb_;
     std::thread thread_;
     std::mutex mtx_;
     std::condition_variable cv_;
     std::deque<std::function<void()>> queue_;
     std::atomic<bool> stop_{ false };
+    std::atomic<bool> busy_{ false };
     std::recursive_mutex snapMtx_;
     UiSnapshot snap_;
     AppConfig cfg_;

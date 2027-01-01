@@ -2,6 +2,7 @@
 #include "scheduler.hpp"
 #include "util.hpp"
 #include "config.hpp"
+#include "profile.hpp"
 #include "qrcodegen.hpp"
 
 #ifdef _WIN32
@@ -194,6 +195,43 @@ static std::wstring entryLine(int index, const Entry& en) {
     return s;
 }
 
+static std::wstring templateLine(int index, const MessageTemplate& t) {
+    std::wstring s = L"[" + std::to_wstring(index + 1) + L"] " + t.name + L"  " + t.target + L" " + t.message + L"  ";
+    if (t.random_time) s += L"随机 " + t.start_time + L"-" + t.end_time;
+    else s += L"固定 " + t.start_time;
+    s += L"  " + t.zone;
+    return s;
+}
+
+static int account_position(const std::vector<AccountInfo>& accts, const std::string& id) {
+    for (size_t i = 0; i < accts.size(); i++) {
+        if (accts[i].id == id) return (int)i;
+    }
+    return 0;
+}
+
+static std::string current_account_id(AccountManager& mgr, int accountIdx) {
+    auto accts = mgr.accounts();
+    if (accts.empty()) return std::string();
+    if (accountIdx < 0) accountIdx = 0;
+    if (accountIdx >= (int)accts.size()) accountIdx = (int)accts.size() - 1;
+    return accts[(size_t)accountIdx].id;
+}
+
+static std::wstring account_label(AccountManager& mgr, const std::string& id) {
+    for (const auto& a : mgr.accounts()) {
+        if (a.id == id) return a.label;
+    }
+    return utf8_to_wide(id);
+}
+
+static std::string trim_ascii(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+    return s.substr(b, e - b);
+}
+
 static std::wstring joinLog(const UiSnapshot& s, int maxLines, int maxCols) {
     std::wstring out;
     int start = (int)s.log.size() - maxLines;
@@ -204,11 +242,19 @@ static std::wstring joinLog(const UiSnapshot& s, int maxLines, int maxCols) {
     return out;
 }
 
-static std::string renderScreen(Worker& worker, int selected, int cols, int rows, bool offline) {
-    UiSnapshot s = worker.snapshot();
-    AppConfig cfg = worker.configSnapshot();
+static std::string renderScreen(AccountManager& mgr, int accountIdx, int selected, int cols, int rows, bool offline) {
+    auto accts = mgr.accounts();
+    if (accts.empty()) return std::string();
+    if (accountIdx < 0) accountIdx = 0;
+    if (accountIdx >= (int)accts.size()) accountIdx = (int)accts.size() - 1;
+    const std::string accId = accts[(size_t)accountIdx].id;
+    Worker* worker = mgr.worker(accId);
+    UiSnapshot s = worker ? worker->snapshot() : UiSnapshot{};
+    AppConfig cfg = worker ? worker->configSnapshot() : AppConfig{};
     const auto& entries = cfg.entries;
+    auto templates = mgr.templates();
     int inner = cols - 2;
+    int usedLines = 0;
 
     std::string out = "\x1b[H";
     auto line = [&](const std::wstring& t, const char* color = nullptr) {
@@ -217,14 +263,28 @@ static std::string renderScreen(Worker& worker, int selected, int cols, int rows
         if (color) out += color;
         out += wide_to_utf8(clipped);
         out += "\x1b[0m\r\n";
+        usedLines++;
     };
 
     line(L"tgAutoCheckin TUI  " + std::wstring(offline ? L"[离线模式]" : L"[在线模式]"), "\x1b[1;36m");
-    line(L"状态：" + s.status + L"    账号：" + (s.loggedIn ? s.account : std::wstring(L"未登录")));
+    std::wstring accLine = L"账号（" + std::to_wstring(accts.size()) + L"）：";
+    for (int i = 0; i < (int)accts.size(); i++) {
+        if (i == accountIdx) accLine += L"> ";
+        accLine += L"[" + std::to_wstring(i + 1) + L"] " + accts[(size_t)i].label + L"  ";
+    }
+    line(accLine, "\x1b[1m");
+    line(L"状态：" + s.status + L"    当前：" + (s.loggedIn ? s.account : std::wstring(L"未登录")));
     line(L"下次定时：" + (s.nextSend.empty() ? std::wstring(L"--") : s.nextSend));
     out += "\x1b[2K\r\n";
 
-    line(L"条目（" + std::to_wstring(entries.size()) + L"）", "\x1b[1m");
+    line(L"模板（" + std::to_wstring(templates.size()) + L"）", "\x1b[1m");
+    if (templates.empty()) line(L"  （按 t 从当前条目创建模板）");
+    else {
+        for (int i = 0; i < (int)templates.size(); i++) line(L"  " + templateLine(i, templates[(size_t)i]));
+    }
+    out += "\x1b[2K\r\n";
+
+    line(L"当前账号条目（" + std::to_wstring(entries.size()) + L"）", "\x1b[1m");
     if (entries.empty()) line(L"  （无条目，按 a 添加）");
     for (int i = 0; i < (int)entries.size(); i++) {
         std::wstring l = entryLine(i, entries[(size_t)i]);
@@ -243,6 +303,11 @@ static std::string renderScreen(Worker& worker, int selected, int cols, int rows
         line(L"  " + s.qrUrl, "\x1b[36m");
         qr = renderQr(s.qrUrl, inner);
         if (qr.empty()) line(L"（终端过窄，无法显示二维码，请复制上方链接）", "\x1b[33m");
+        else {
+            int qrLineCount = (int)std::count(qr.begin(), qr.end(), '\n');
+            out += "\x1b[2K" + qr;
+            usedLines += qrLineCount;
+        }
     } else if (s.loggedIn) {
         line(L"已登录，等待下一次定时发送。", "\x1b[32m");
     } else {
@@ -250,29 +315,17 @@ static std::string renderScreen(Worker& worker, int selected, int cols, int rows
     }
     out += "\x1b[2K\r\n";
 
-    // 计算日志可用行数
-    int fixed = 3 + 1 + 1 + (int)entries.size() + 1 + 1; // header/status/blank + title + entries + blank
-    int qrLines = 0;
-    if (s.qrVisible) {
-        qrLines = 2;
-        if (!qr.empty()) {
-            qrLines += (int)std::count(qr.begin(), qr.end(), '\n');
-        } else {
-            qrLines += 1;
-        }
-    }
-    int footer = 1;
-    int logSpace = rows - fixed - qrLines - 1 - footer;
+    int footerLines = 2;
+    int logSpace = rows - usedLines - 1 - 1 - footerLines;
     if (logSpace < 3) logSpace = 3;
 
     line(L"日志", "\x1b[1m");
-    if (!qr.empty()) {
-        out += "\x1b[2K" + qr;
-    }
     out += wide_to_utf8(joinLog(s, logSpace, inner));
     out += "\x1b[J";
-    std::wstring help = L"[l]扫码登录 [s]立即发送 [a]新增 [d]删除 [e]编辑 [p]两步验证 [↑↓]选择 [q]退出";
-    out += "\x1b[2K\x1b[7m" + wide_to_utf8(trimWidth(help, inner)) + "\x1b[0m";
+    std::wstring help1 = L"[l]登录 [s]立即发送 [a]新增 [d]删除 [e]编辑 [p]两步验证 [↑↓]选择 [Tab]切换账号 [q]退出";
+    std::wstring help2 = L"[n]新建 [m]重命名 [x]删除账号 [t]条目存为模板 [u]用模板新增 [v]删除模板";
+    out += "\x1b[2K\x1b[7m" + wide_to_utf8(trimWidth(help1, inner)) + "\x1b[0m\r\n";
+    out += "\x1b[2K\x1b[7m" + wide_to_utf8(trimWidth(help2, inner)) + "\x1b[0m";
     return out;
 }
 
@@ -317,6 +370,7 @@ static void saveEntries(Worker& w, const std::vector<Entry>& entries) {
     AppConfig cfg = w.configSnapshot();
     cfg.entries = entries;
     w.cmdSave(cfg);
+    w.waitIdle(2000);
 }
 
 static bool editEntry(Worker& w, int sel) {
@@ -365,7 +419,7 @@ static bool editEntry(Worker& w, int sel) {
     return true;
 }
 
-static void runLineMode(Worker& w, bool online) {
+static void runLineMode(AccountManager& mgr, int accountIdx) {
     std::string line;
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
@@ -376,46 +430,134 @@ static void runLineMode(Worker& w, bool online) {
         if (cmd.empty()) continue;
         if (cmd == "quit" || cmd == "exit" || cmd == "q") break;
         if (cmd == "help") {
-            std::cout << "status | entries | log | login | send <n> | password <pwd> | quit\n";
+            std::cout << "status | accounts | use <n> | account-add [label] | account-rename <label> | account-delete\n"
+                         "entries | log | login | send <n> | password <pwd> | quit\n"
+                         "templates | template-save <entry-n> <name> | template-add <template-n> | template-delete <template-n>\n";
             continue;
         }
+        auto accts = mgr.accounts();
+        if (accts.empty()) { std::cout << "no accounts\n"; break; }
+        if (accountIdx < 0) accountIdx = 0;
+        if (accountIdx >= (int)accts.size()) accountIdx = (int)accts.size() - 1;
+        std::string aid = accts[(size_t)accountIdx].id;
+        Worker* w = mgr.worker(aid);
+        if (!w) { std::cout << "worker missing\n"; continue; }
         if (cmd == "status") {
-            UiSnapshot s = w.snapshot();
-            std::cout << wide_to_utf8(L"状态：" + s.status + L"  账号：" + (s.loggedIn ? s.account : std::wstring(L"未登录")) + L"  下次：" + (s.nextSend.empty() ? std::wstring(L"--") : s.nextSend)) << "\n";
+            UiSnapshot s = w->snapshot();
+            std::cout << wide_to_utf8(L"账号：" + accts[(size_t)accountIdx].label + L"  状态：" + s.status + L"  已登录：" + (s.loggedIn ? s.account : std::wstring(L"未登录")) + L"  下次：" + (s.nextSend.empty() ? std::wstring(L"--") : s.nextSend)) << "\n";
+            continue;
+        }
+        if (cmd == "accounts") {
+            for (size_t i = 0; i < accts.size(); i++) {
+                UiSnapshot s = mgr.snapshot(accts[i].id);
+                std::cout << (i == (size_t)accountIdx ? "> " : "  ") << "[" << (i + 1) << "] " << wide_to_utf8(accts[i].label)
+                          << "  " << wide_to_utf8(s.loggedIn ? s.account : s.status) << "\n";
+            }
+            continue;
+        }
+        if (cmd == "use") {
+            int n = atoi(arg.c_str());
+            if (n < 1 || n > (int)accts.size()) { std::cout << "bad index\n"; continue; }
+            accountIdx = n - 1;
+            std::cout << "当前账号：" << wide_to_utf8(accts[(size_t)accountIdx].label) << "\n";
+            continue;
+        }
+        if (cmd == "account-add") {
+            std::string id;
+            if (mgr.createAccount(utf8_to_wide(arg), id)) {
+                auto next = mgr.accounts();
+                accountIdx = account_position(next, id);
+                std::cout << "已创建账号：" << wide_to_utf8(next[(size_t)accountIdx].label) << "\n";
+            } else {
+                std::cout << "创建账号失败\n";
+            }
+            continue;
+        }
+        if (cmd == "account-rename") {
+            std::string name = trim_ascii(arg);
+            if (name.empty()) { std::cout << "usage: account-rename <label>\n"; continue; }
+            std::cout << (mgr.renameAccount(aid, utf8_to_wide(name)) ? "重命名成功\n" : "重命名失败\n");
+            continue;
+        }
+        if (cmd == "account-delete") {
+            if (mgr.deleteAccount(aid)) { accountIdx = 0; std::cout << "账号已删除\n"; }
+            else std::cout << "删除账号失败\n";
             continue;
         }
         if (cmd == "entries") {
-            AppConfig cfg = w.configSnapshot();
+            AppConfig cfg = w->configSnapshot();
             for (size_t i = 0; i < cfg.entries.size(); i++) {
                 std::cout << wide_to_utf8(entryLine((int)i, cfg.entries[i])) << "\n";
             }
             continue;
         }
+        if (cmd == "templates") {
+            auto tpls = mgr.templates();
+            for (size_t i = 0; i < tpls.size(); i++) {
+                std::cout << wide_to_utf8(templateLine((int)i, tpls[i])) << "\n";
+            }
+            continue;
+        }
+        if (cmd == "template-save") {
+            size_t sp2 = arg.find(' ');
+            int n = sp2 == std::string::npos ? 0 : atoi(arg.substr(0, sp2).c_str());
+            std::string name = sp2 == std::string::npos ? std::string() : trim_ascii(arg.substr(sp2 + 1));
+            AppConfig cfg = w->configSnapshot();
+            if (n < 1 || n > (int)cfg.entries.size()) { std::cout << "bad index\n"; continue; }
+            MessageTemplate t = template_from_entry(utf8_to_wide(name), cfg.entries[(size_t)(n - 1)]);
+            std::string tid = mgr.createTemplate(t);
+            if (tid.empty()) std::cout << "模板保存失败\n";
+            else std::cout << "模板已保存：" << wide_to_utf8(t.name) << "\n";
+            continue;
+        }
+        if (cmd == "template-add") {
+            auto tpls = mgr.templates();
+            int n = atoi(arg.c_str());
+            if (n < 1 || n > (int)tpls.size()) { std::cout << "bad index\n"; continue; }
+            std::string err;
+            if (mgr.addTemplateToAccount(tpls[(size_t)(n - 1)].id, aid, err)) {
+                w->waitIdle(2000);
+                std::cout << "已添加模板到当前账号：" << wide_to_utf8(tpls[(size_t)(n - 1)].name) << "\n";
+            } else {
+                std::cout << "添加模板失败：" << err << "\n";
+            }
+            continue;
+        }
+        if (cmd == "template-delete") {
+            auto tpls = mgr.templates();
+            int n = atoi(arg.c_str());
+            if (n < 1 || n > (int)tpls.size()) { std::cout << "bad index\n"; continue; }
+            std::cout << (mgr.deleteTemplate(tpls[(size_t)(n - 1)].id) ? "模板已删除\n" : "删除模板失败\n");
+            continue;
+        }
         if (cmd == "log") {
-            UiSnapshot s = w.snapshot();
+            UiSnapshot s = w->snapshot();
             for (const auto& l : s.log) std::cout << wide_to_utf8(l) << "\n";
             continue;
         }
-        if (cmd == "login") { if (online) w.cmdLogin(); else std::cout << "offline\n"; continue; }
-        if (cmd == "password" && !arg.empty()) { if (online) w.cmdPassword(utf8_to_wide(arg)); else std::cout << "offline\n"; continue; }
+        if (cmd == "login") { w->cmdLogin(); continue; }
+        if (cmd == "password" && !arg.empty()) { w->cmdPassword(utf8_to_wide(arg)); continue; }
         if (cmd == "send") {
-            AppConfig cfg = w.configSnapshot();
+            AppConfig cfg = w->configSnapshot();
             int n = atoi(arg.c_str());
             if (n < 1 || n > (int)cfg.entries.size()) { std::cout << "bad index\n"; continue; }
-            if (online) w.cmdSendNow(cfg.entries[(size_t)(n - 1)].target, cfg.entries[(size_t)(n - 1)].message);
+            w->cmdSendNow(cfg.entries[(size_t)(n - 1)].target, cfg.entries[(size_t)(n - 1)].message);
             continue;
         }
         std::cout << "unknown command\n";
     }
-    w.stop();
 }
 
 static void printHelp() {
     std::cout << "tgAutoCheckin TUI\n"
                  "用法: tgAutoCheckin-tui [--offline] [--help]\n"
-                 "  --offline  不连接 Telegram，只查看/编辑本地条目（测试用）\n"
-                 "交互按键: [l]扫码登录 [s]立即发送 [a]新增 [d]删除 [e]编辑 [p]两步验证 [↑↓]选择 [q]退出\n"
-                 "非终端输入（管道/脚本）下支持行命令: status | entries | log | login | send <n> | password <pwd> | quit\n";
+                 "  --offline  不连接 Telegram，可查看/编辑账号、条目与模板\n"
+                 "交互按键: [l]登录 [s]立即发送 [a]新增 [d]删除 [e]编辑 [p]两步验证 [↑↓]选择 [Tab]切换账号 [q]退出\n"
+                 "          [n]新建 [m]重命名 [x]删除账号 [t]条目存为模板 [u]用模板新增 [v]删除模板\n"
+                 "非终端输入（管道/脚本）下支持行命令:\n"
+                 "  status | accounts | use <n> | account-add [label] | account-rename <label> | account-delete\n"
+                 "  entries | log | login | send <n> | password <pwd> | quit\n"
+                 "  templates | template-save <entry-n> <name> | template-add <template-n> | template-delete <template-n>\n";
 }
 
 static bool snapshotKeyEquals(const UiSnapshot& a, const UiSnapshot& b) {
@@ -430,23 +572,24 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--help" || a == "-h") { printHelp(); return 0; }
-        if (a == "--version" || a == "-V") { std::cout << "tgAutoCheckin 1.1.0 TUI\n"; return 0; }
+        if (a == "--version" || a == "-V") { std::cout << "tgAutoCheckin 1.2.0 TUI\n"; return 0; }
         if (a == "--offline") { offline = true; continue; }
         std::cerr << "unknown option: " << a << "\n";
         printHelp();
         return 2;
     }
 
-    auto worker = std::make_unique<Worker>(nullptr);
-    worker->setNotifyCallback([] { g_dirty.store(true); });
+    auto mgr = std::make_unique<AccountManager>(offline);
+    mgr->setNotifyCallback([] { g_dirty.store(true); });
+    mgr->startAll();
+    int accountIdx = 0;
 
     if (!stdin_is_tty() || !stdout_is_tty()) {
-        if (!offline) worker->start();
-        runLineMode(*worker, !offline);
+        runLineMode(*mgr, accountIdx);
+        mgr->stopAll();
         return 0;
     }
 
-    if (!offline) worker->start();
 #ifndef _WIN32
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
@@ -461,17 +604,24 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point lastDraw = std::chrono::steady_clock::now();
     AppConfig lastCfg;
 
+    auto currentId = [&]() { return current_account_id(*mgr, accountIdx); };
+    auto currentWorker = [&]() -> Worker* { return mgr->worker(currentId()); };
     auto draw = [&]() {
         int cols = 100, rows = 32;
         termSize(cols, rows);
-        AppConfig cfg = worker->configSnapshot();
+        auto accts = mgr->accounts();
+        if (accts.empty()) return;
+        if (accountIdx < 0) accountIdx = 0;
+        if (accountIdx >= (int)accts.size()) accountIdx = (int)accts.size() - 1;
+        Worker* w = currentWorker();
+        AppConfig cfg = w ? w->configSnapshot() : AppConfig{};
         if (cfg.entries.empty()) selected = 0;
         else if (selected >= (int)cfg.entries.size()) selected = (int)cfg.entries.size() - 1;
         if (selected < 0) selected = 0;
-        std::string screen = renderScreen(*worker, selected, cols, rows, offline);
+        std::string screen = renderScreen(*mgr, accountIdx, selected, cols, rows, offline);
         std::fwrite(screen.data(), 1, screen.size(), stdout);
         std::fflush(stdout);
-        lastSnap = worker->snapshot();
+        lastSnap = w ? w->snapshot() : UiSnapshot{};
         lastCfg = cfg;
         first = false;
         lastDraw = std::chrono::steady_clock::now();
@@ -518,34 +668,138 @@ int main(int argc, char** argv) {
         int key = readKey(ch);
         if (key == 2) { if (selected > 0) selected--; draw(); }
         else if (key == 3) {
-            AppConfig cfg = worker->configSnapshot();
+            Worker* w = currentWorker();
+            AppConfig cfg = w ? w->configSnapshot() : AppConfig{};
             if (selected + 1 < (int)cfg.entries.size()) selected++;
             draw();
         } else if (key == 1) {
             char c = (char)ch;
             if (c == 'q' || c == 'Q') break;
-            if (c == 'l' || c == 'L') {
-                if (offline) worker->cmdAppendLog(L"离线模式不连接 Telegram");
-                else worker->cmdLogin();
+            if (c == '\t') {
+                auto accts = mgr->accounts();
+                if (!accts.empty()) {
+                    accountIdx = (accountIdx + 1) % (int)accts.size();
+                    selected = 0;
+                }
+                draw();
+            } else if (c == 'n' || c == 'N') {
+                std::string label = readLineCooked(L"新账号名称（留空自动命名）：", false);
+                std::string id;
+                if (mgr->createAccount(utf8_to_wide(label), id)) {
+                    accountIdx = account_position(mgr->accounts(), id);
+                    selected = 0;
+                    if (Worker* nw = mgr->worker(id)) nw->cmdAppendLog(L"账号已创建");
+                } else {
+                    if (Worker* w = currentWorker()) w->cmdAppendLog(L"创建账号失败");
+                }
+                draw();
+            } else if (c == 'm' || c == 'M') {
+                Worker* w = currentWorker();
+                if (!w) { draw(); continue; }
+                std::string id = currentId();
+                std::string label = readLineCooked(L"账号名称（当前 " + account_label(*mgr, id) + L"）：", false);
+                if (!label.empty()) {
+                    if (mgr->renameAccount(id, utf8_to_wide(label))) w->cmdAppendLog(L"账号已重命名");
+                    else w->cmdAppendLog(L"重命名账号失败");
+                }
+                draw();
+            } else if (c == 'x' || c == 'X') {
+                Worker* w = currentWorker();
+                if (w) {
+                    std::string id = currentId();
+                    if (id == kDefaultAccountId) {
+                        w->cmdAppendLog(L"主账号不能删除");
+                    } else {
+                        std::string confirm = readLineCooked(L"删除当前账号及其本地配置？输入 yes 确认：", false);
+                        if (confirm == "yes") {
+                            if (mgr->deleteAccount(id)) {
+                                accountIdx = 0;
+                                selected = 0;
+                                if (Worker* dw = mgr->worker(kDefaultAccountId)) dw->cmdAppendLog(L"账号已删除，本地数据保留为备份");
+                            }
+                        }
+                    }
+                }
+                draw();
+            } else if (c == 't' || c == 'T') {
+                Worker* w = currentWorker();
+                if (w) {
+                    AppConfig cfg = w->configSnapshot();
+                    if (selected >= 0 && selected < (int)cfg.entries.size()) {
+                        const Entry& en = cfg.entries[(size_t)selected];
+                        std::wstring defName = en.target + L" " + en.message;
+                        std::string name = readLineCooked(L"模板名称（当前 " + defName + L"）：", false);
+                        MessageTemplate t = template_from_entry(utf8_to_wide(name), en);
+                        if (!mgr->createTemplate(t).empty()) w->cmdAppendLog(L"模板已创建：" + t.name);
+                        else w->cmdAppendLog(L"模板创建失败");
+                    } else {
+                        w->cmdAppendLog(L"请先选择条目");
+                    }
+                }
+                draw();
+            } else if (c == 'u' || c == 'U') {
+                Worker* w = currentWorker();
+                if (w) {
+                    auto tpls = mgr->templates();
+                    if (tpls.empty()) {
+                        w->cmdAppendLog(L"还没有模板，按 t 从条目创建");
+                    } else {
+                        std::string nstr = readLineCooked(L"要添加到当前账号的模板编号（1-" + std::to_wstring(tpls.size()) + L"）：", false);
+                        int n = atoi(nstr.c_str());
+                        if (n >= 1 && n <= (int)tpls.size()) {
+                            std::string err;
+                            if (mgr->addTemplateToAccount(tpls[(size_t)(n - 1)].id, currentId(), err)) {
+                                w->waitIdle(2000);
+                                w->cmdAppendLog(L"已添加模板：" + tpls[(size_t)(n - 1)].name);
+                            } else {
+                                w->cmdAppendLog(L"添加模板失败：" + utf8_to_wide(err));
+                            }
+                        }
+                    }
+                }
+                draw();
+            } else if (c == 'v' || c == 'V') {
+                Worker* w = currentWorker();
+                if (w) {
+                    auto tpls = mgr->templates();
+                    if (tpls.empty()) {
+                        w->cmdAppendLog(L"没有可删除的模板");
+                    } else {
+                        std::string nstr = readLineCooked(L"要删除的模板编号（1-" + std::to_wstring(tpls.size()) + L"）：", false);
+                        int n = atoi(nstr.c_str());
+                        if (n >= 1 && n <= (int)tpls.size()) {
+                            if (mgr->deleteTemplate(tpls[(size_t)(n - 1)].id)) w->cmdAppendLog(L"模板已删除，账号里的条目保留");
+                            else w->cmdAppendLog(L"删除模板失败");
+                        }
+                    }
+                }
+                draw();
+            } else if (c == 'l' || c == 'L') {
+                if (Worker* w = currentWorker()) w->cmdLogin();
                 draw();
             } else if (c == 's' || c == 'S') {
-                AppConfig cfg = worker->configSnapshot();
+                Worker* w = currentWorker();
+                AppConfig cfg = w ? w->configSnapshot() : AppConfig{};
                 if (selected >= 0 && selected < (int)cfg.entries.size()) {
-                    if (!offline) worker->cmdSendNow(cfg.entries[(size_t)selected].target, cfg.entries[(size_t)selected].message);
+                    w->cmdSendNow(cfg.entries[(size_t)selected].target, cfg.entries[(size_t)selected].message);
                 }
                 draw();
             } else if (c == 'a' || c == 'A') {
-                AppConfig cfg = worker->configSnapshot();
+                Worker* w = currentWorker();
+                if (!w) { draw(); continue; }
+                AppConfig cfg = w->configSnapshot();
                 Entry en;
                 en.id = make_entry_id();
                 en.zone = current_zone_key();
                 cfg.entries.push_back(en);
-                saveEntries(*worker, cfg.entries);
+                saveEntries(*w, cfg.entries);
                 selected = (int)cfg.entries.size() - 1;
-                editEntry(*worker, selected);
+                editEntry(*w, selected);
                 draw();
             } else if (c == 'd' || c == 'D') {
-                AppConfig cfg = worker->configSnapshot();
+                Worker* w = currentWorker();
+                if (!w) { draw(); continue; }
+                AppConfig cfg = w->configSnapshot();
                 if (selected >= 0 && selected < (int)cfg.entries.size()) {
                     cfg.entries.erase(cfg.entries.begin() + selected);
                     if (cfg.entries.empty()) {
@@ -555,22 +809,24 @@ int main(int argc, char** argv) {
                         cfg.entries.push_back(en);
                     }
                     selected = 0;
-                    saveEntries(*worker, cfg.entries);
+                    saveEntries(*w, cfg.entries);
                 }
                 draw();
             } else if (c == 'e' || c == 'E') {
-                editEntry(*worker, selected);
+                if (Worker* w = currentWorker()) editEntry(*w, selected);
                 draw();
             } else if (c == 'p' || c == 'P') {
-                UiSnapshot s = worker->snapshot();
+                Worker* w = currentWorker();
+                if (!w) { draw(); continue; }
+                UiSnapshot s = w->snapshot();
                 if (s.passwordNeeded) {
-                    if (offline) worker->cmdAppendLog(L"离线模式不能提交密码");
+                    if (offline) w->cmdAppendLog(L"离线模式不能提交密码");
                     else {
                         std::string pwd = readLineCooked(L"两步验证密码：", true);
-                        if (!pwd.empty()) worker->cmdPassword(utf8_to_wide(pwd));
+                        if (!pwd.empty()) w->cmdPassword(utf8_to_wide(pwd));
                     }
                 } else {
-                    worker->cmdAppendLog(L"当前不需要两步验证密码");
+                    w->cmdAppendLog(L"当前不需要两步验证密码");
                 }
                 draw();
             } else if (c == 'r' || c == 'R') {
@@ -581,8 +837,10 @@ int main(int argc, char** argv) {
         auto now = std::chrono::steady_clock::now();
         bool timeUp = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastDraw).count() > 400;
         if (g_dirty.exchange(false) || timeUp) {
-            AppConfig cfg = worker->configSnapshot();
-            UiSnapshot s = worker->snapshot();
+            Worker* w = currentWorker();
+            if (!w) { draw(); continue; }
+            AppConfig cfg = w->configSnapshot();
+            UiSnapshot s = w->snapshot();
             bool cfgSame = cfg.entries.size() == lastCfg.entries.size() && cfg.entries.size() > 0
                 ? true : cfg.entries.size() == lastCfg.entries.size();
             if (cfgSame) {
@@ -600,6 +858,6 @@ int main(int argc, char** argv) {
 
     rawOff();
     std::cout << "\x1b[?25h\x1b[0m\n";
-    worker->stop();
+    mgr->stopAll();
     return 0;
 }

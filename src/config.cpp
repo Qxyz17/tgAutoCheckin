@@ -9,6 +9,7 @@
 #include <knownfolders.h>
 #else
 #include <sys/stat.h>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,7 +20,21 @@
 
 namespace tgc {
 
+bool account_id_valid(const std::string& id) {
+    if (id.empty() || id.size() > 64) return false;
+    for (char c : id) {
+        bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 #ifdef _WIN32
+static std::wstring join_path(const std::wstring& dir, const wchar_t* name) { return dir + L"\\" + name; }
+static bool ensure_dir(const std::wstring& dir) {
+    if (CreateDirectoryW(dir.c_str(), nullptr)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
 std::wstring data_dir() {
     std::wstring dir;
     PWSTR local = nullptr;
@@ -38,9 +53,19 @@ std::wstring data_dir() {
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }
-std::wstring config_path() { return data_dir() + L"\\config.json"; }
-std::wstring session_path() { return data_dir() + L"\\session.json"; }
-std::wstring state_path() { return data_dir() + L"\\state.json"; }
+std::wstring accounts_path() { return join_path(data_dir(), L"accounts.json"); }
+std::wstring account_dir(const std::string& account_id) {
+    std::wstring root = data_dir();
+    if (account_id.empty() || account_id == kDefaultAccountId) return root;
+    std::wstring base = join_path(root, L"accounts");
+    ensure_dir(base);
+    std::wstring dir = join_path(base, utf8_to_wide(account_id).c_str());
+    ensure_dir(dir);
+    return dir;
+}
+std::wstring config_path(const std::string& account_id) { return join_path(account_dir(account_id), L"config.json"); }
+std::wstring session_path(const std::string& account_id) { return join_path(account_dir(account_id), L"session.json"); }
+std::wstring state_path(const std::string& account_id) { return join_path(account_dir(account_id), L"state.json"); }
 #else
 static std::wstring home_dir() {
     const char* xdg = getenv("XDG_CONFIG_HOME");
@@ -58,17 +83,27 @@ std::wstring data_dir() {
     return dir;
 }
 static std::wstring join_path(const std::wstring& dir, const wchar_t* name) { return dir + L"/" + name; }
-std::wstring config_path() { return join_path(data_dir(), L"config.json"); }
-std::wstring session_path() { return join_path(data_dir(), L"session.json"); }
-std::wstring state_path() { return join_path(data_dir(), L"state.json"); }
+static bool ensure_dir(const std::wstring& dir) {
+    if (mkdir(wide_to_utf8(dir).c_str(), 0700) == 0) return true;
+    return errno == EEXIST;
+}
+std::wstring accounts_path() { return join_path(data_dir(), L"accounts.json"); }
+std::wstring account_dir(const std::string& account_id) {
+    std::wstring root = data_dir();
+    if (account_id.empty() || account_id == kDefaultAccountId) return root;
+    std::wstring base = join_path(root, L"accounts");
+    ensure_dir(base);
+    std::wstring dir = join_path(base, utf8_to_wide(account_id).c_str());
+    ensure_dir(dir);
+    return dir;
+}
+std::wstring config_path(const std::string& account_id) { return join_path(account_dir(account_id), L"config.json"); }
+std::wstring session_path(const std::string& account_id) { return join_path(account_dir(account_id), L"session.json"); }
+std::wstring state_path(const std::string& account_id) { return join_path(account_dir(account_id), L"state.json"); }
 #endif
 
-bool load_session(AuthState& st);
-bool save_session(const AuthState& st);
-void clear_session();
-
 #ifdef _WIN32
-static std::string read_file_utf8(const std::wstring& path) {
+std::string read_text_file(const std::wstring& path) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return std::string();
     LARGE_INTEGER sz{};
@@ -81,7 +116,7 @@ static std::string read_file_utf8(const std::wstring& path) {
     return s;
 }
 
-static bool write_file_utf8(const std::wstring& path, const std::string& s) {
+bool write_text_file(const std::wstring& path, const std::string& s, bool) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     DWORD wrote = 0;
@@ -91,7 +126,7 @@ static bool write_file_utf8(const std::wstring& path, const std::string& s) {
     return ok && wrote == s.size();
 }
 #else
-static std::string read_file_utf8(const std::wstring& path) {
+std::string read_text_file(const std::wstring& path) {
     FILE* f = fopen(wide_to_utf8(path).c_str(), "rb");
     if (!f) return std::string();
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return std::string(); }
@@ -105,7 +140,7 @@ static std::string read_file_utf8(const std::wstring& path) {
     return s;
 }
 
-static bool write_file_utf8(const std::wstring& path, const std::string& s, bool private_file = false) {
+bool write_text_file(const std::wstring& path, const std::string& s, bool private_file) {
     std::string p = wide_to_utf8(path);
     FILE* f = fopen(p.c_str(), "wb");
     if (!f) return false;
@@ -124,8 +159,8 @@ static std::wstring normalize_zone(const std::wstring& z) {
     return L"Asia/Shanghai";
 }
 
-bool load_config(AppConfig& cfg) {
-    std::string raw = read_file_utf8(config_path());
+bool load_config(AppConfig& cfg, const std::string& account_id) {
+    std::string raw = read_text_file(config_path(account_id));
     if (raw.empty()) return false;
     try {
         auto j = nlohmann::json::parse(raw);
@@ -136,6 +171,7 @@ bool load_config(AppConfig& cfg) {
                 if (!e.is_object()) continue;
                 Entry en;
                 en.id = e.value("id", std::string());
+                if (e.contains("template_id") && e["template_id"].is_string()) en.template_id = e["template_id"].get<std::string>();
                 if (e.contains("target") && e["target"].is_string()) en.target = utf8_to_wide(e["target"].get<std::string>());
                 if (e.contains("message") && e["message"].is_string()) en.message = utf8_to_wide(e["message"].get<std::string>());
                 if (e.contains("random_time") && e["random_time"].is_boolean()) en.random_time = e["random_time"].get<bool>();
@@ -171,7 +207,7 @@ bool load_config(AppConfig& cfg) {
     } catch (...) { return false; }
 }
 
-bool save_config(const AppConfig& cfg) {
+bool save_config(const AppConfig& cfg, const std::string& account_id) {
     try {
         nlohmann::json j;
         j["catch_up"] = cfg.catch_up;
@@ -179,6 +215,7 @@ bool save_config(const AppConfig& cfg) {
         for (const auto& en : cfg.entries) {
             nlohmann::json e;
             e["id"] = en.id;
+            if (!en.template_id.empty()) e["template_id"] = en.template_id;
             e["target"] = wide_to_utf8(en.target);
             e["message"] = wide_to_utf8(en.message);
             e["random_time"] = en.random_time;
@@ -189,12 +226,12 @@ bool save_config(const AppConfig& cfg) {
             e["planned_utc"] = en.planned_utc;
             j["entries"].push_back(e);
         }
-        return write_file_utf8(config_path(), j.dump(2));
+        return write_text_file(config_path(account_id), j.dump(2));
     } catch (...) { return false; }
 }
 
-bool load_runtime(AppRuntime& st) {
-    std::string raw = read_file_utf8(state_path());
+bool load_runtime(AppRuntime& st, const std::string& account_id) {
+    std::string raw = read_text_file(state_path(account_id));
     if (raw.empty()) return false;
     try {
         auto j = nlohmann::json::parse(raw);
@@ -205,13 +242,13 @@ bool load_runtime(AppRuntime& st) {
     } catch (...) { return false; }
 }
 
-bool save_runtime(const AppRuntime& st) {
+bool save_runtime(const AppRuntime& st, const std::string& account_id) {
     try {
         nlohmann::json j;
         j["logged_in"] = st.logged_in;
         j["self_username"] = wide_to_utf8(st.self_username);
         j["self_name"] = wide_to_utf8(st.self_name);
-        return write_file_utf8(state_path(), j.dump(2));
+        return write_text_file(state_path(account_id), j.dump(2));
     } catch (...) { return false; }
 }
 
@@ -287,11 +324,11 @@ int random_minute_inclusive(int start_minute, int end_minute) {
 namespace tgc {
 static std::string serialize_key(const Bytes& k) { return to_hex(k); }
 
-bool load_session(AuthState& st) {
+bool load_session(AuthState& st, const std::string& account_id) {
     std::string raw;
 #ifdef _WIN32
     {
-        HANDLE h = CreateFileW(session_path().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        HANDLE h = CreateFileW(session_path(account_id).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER sz{};
         GetFileSizeEx(h, &sz);
@@ -302,7 +339,7 @@ bool load_session(AuthState& st) {
         raw.resize(got);
     }
 #else
-    raw = read_file_utf8(session_path());
+    raw = read_text_file(session_path(account_id));
 #endif
     if (raw.empty()) return false;
     try {
@@ -326,7 +363,7 @@ bool load_session(AuthState& st) {
     } catch (...) { return false; }
 }
 
-bool save_session(const AuthState& st) {
+bool save_session(const AuthState& st, const std::string& account_id) {
     try {
         nlohmann::json j;
         j["auth_key"] = serialize_key(st.auth_key);
@@ -338,7 +375,7 @@ bool save_session(const AuthState& st) {
         for (const auto& d : st.dc_options) j["dc_options"].push_back({ {"id", d.id}, {"ip", d.ip}, {"port", d.port} });
         std::string s = j.dump(2);
 #ifdef _WIN32
-        std::wstring path = session_path();
+        std::wstring path = session_path(account_id);
         HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) return false;
         DWORD wrote = 0;
@@ -346,16 +383,16 @@ bool save_session(const AuthState& st) {
         CloseHandle(h);
         return ok && wrote == s.size();
 #else
-        return write_file_utf8(session_path(), s, true);
+        return write_text_file(session_path(account_id), s, true);
 #endif
     } catch (...) { return false; }
 }
 
-void clear_session() {
+void clear_session(const std::string& account_id) {
 #ifdef _WIN32
-    DeleteFileW(session_path().c_str());
+    DeleteFileW(session_path(account_id).c_str());
 #else
-    std::remove(wide_to_utf8(session_path()).c_str());
+    std::remove(wide_to_utf8(session_path(account_id)).c_str());
 #endif
 }
 
@@ -366,7 +403,7 @@ bool import_python_session(AuthState& st) {
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return false;
     std::wstring oldDir = std::wstring(base) + L"\\TGCheckin";
-    std::string raw = read_file_utf8(oldDir + L"\\config.json");
+    std::string raw = read_text_file(oldDir + L"\\config.json");
     std::wstring name = L"tg_checkin";
     if (!raw.empty()) {
         try {

@@ -8,6 +8,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cstdlib>
+#include <mutex>
 #ifndef _WIN32
 #include <sys/types.h>
 #include <unistd.h>
@@ -281,10 +282,14 @@ static std::string zone_env(const std::wstring& zone) {
     return wide_to_utf8(m ? std::wstring(m->iana) : zone);
 }
 
+// TZ 是进程级环境变量，多账号线程切换时区必须串行
+static std::recursive_mutex g_tz_mutex;
+
 struct TzGuard {
+    std::unique_lock<std::recursive_mutex> lock;
     std::string saved;
     bool had = false;
-    explicit TzGuard(const std::string& z) {
+    explicit TzGuard(const std::string& z) : lock(g_tz_mutex) {
         const char* tz = getenv("TZ");
         had = tz != nullptr;
         if (had) saved = tz;
@@ -295,8 +300,6 @@ struct TzGuard {
         if (had) setenv("TZ", saved.c_str(), 1); else unsetenv("TZ");
         tzset();
     }
-    TzGuard(const TzGuard&) = delete;
-    TzGuard& operator=(const TzGuard&) = delete;
 };
 
 bool utc_to_zone(const std::wstring& zone, int64_t utc, LocalTime& local) {
